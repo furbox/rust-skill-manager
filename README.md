@@ -5,8 +5,17 @@ Cross-platform desktop skill manager built with Rust and [egui](https://github.c
 
 ## Status
 
-Scaffold: the app shell (top bar, searchable sidebar, detail pane, persisted state) works against
-placeholder data. The real skill data model is not implemented yet.
+T1 (S1) done: the window shows the skills actually installed on this PC. On startup
+(and on demand via the "Rescan" button) the app scans the Pi global-skill roots
+(`~/.pi/agent/skills` and `~/.agents/skills`) for directories containing `SKILL.md`,
+parses their frontmatter with std only, and groups them by root in the sidebar with a
+search box. The detail pane shows name, description, root, paths, file count,
+human-readable size, modified date, author/version when present, plus clear warnings
+for invalid skills (with the reason) and duplicated names (with the other paths).
+When nothing is found, the detail pane says so and lists the scanned roots.
+Only UI state (search text, selected skill) is persisted; scan results are rebuilt
+on every startup. Update checks/downloads (S2) and search/install (S3) are not
+implemented yet.
 
 ## Requirements
 
@@ -42,6 +51,7 @@ The executable lands in `target/release/rust-skill-manager` (`.exe` on Windows).
 ```
 src/main.rs   entry point: logger, window options, eframe::run_native
 src/app.rs    SkillManagerApp: state, persistence, panels
+src/skills.rs installed-skill scanner: frontmatter parser, scan, duplicates (std-only, tested)
 ```
 
 ## Cross-platform builds

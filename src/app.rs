@@ -1,10 +1,14 @@
 //! Application state and UI for the skill manager.
 //!
-//! The data model here is a placeholder: a hand-written list of skills.
-//! It exists so the shell of the app (sidebar, search, detail pane) can be
-//! exercised before the real domain model lands.
+//! Shows the skills installed on this PC, grouped by scan root. The scan
+//! itself lives in [`crate::skills`]; this module only keeps the UI state
+//! (search text, selection) in persisted storage and rescans on startup.
+
+use std::collections::HashSet;
 
 use eframe::egui;
+
+use crate::skills::{self, InstalledSkill, SkillRoot};
 
 /// Derives Deserialize/Serialize so we can persist app state on shutdown.
 #[derive(serde::Deserialize, serde::Serialize)]
@@ -14,84 +18,88 @@ pub struct SkillManagerApp {
     search: String,
     /// Name of the skill currently selected in the list, if any.
     selected: Option<String>,
-    /// Placeholder data until the real data model lands.
-    skills: Vec<Skill>,
-}
-
-#[derive(serde::Deserialize, serde::Serialize)]
-struct Skill {
-    name: String,
-    description: String,
+    /// Fresh scan results; never persisted, rebuilt by [`SkillManagerApp::rescan`].
+    #[serde(skip)]
+    roots: Vec<SkillRoot>,
+    /// Skill names found more than once; derived from `roots` on rescan.
+    #[serde(skip)]
+    duplicates: HashSet<String>,
 }
 
 impl Default for SkillManagerApp {
     fn default() -> Self {
-        Self {
+        let mut app = Self {
             search: String::new(),
             selected: None,
-            skills: sample_skills(),
-        }
+            roots: Vec::new(),
+            duplicates: HashSet::new(),
+        };
+        // A synchronous scan stays simple and fast enough for ~50 skills.
+        app.rescan();
+        app
     }
-}
-
-fn sample_skills() -> Vec<Skill> {
-    [
-        (
-            "branch-pr",
-            "Prepare pull requests using the target repository's contribution policy.",
-        ),
-        (
-            "comment-writer",
-            "Write warm, direct collaboration comments for PRs, issues and chat.",
-        ),
-        (
-            "cognitive-doc-design",
-            "Design guides and READMEs that reduce cognitive load.",
-        ),
-        (
-            "issue-creation",
-            "Create and triage GitHub issues from repository evidence.",
-        ),
-        (
-            "work-unit-commits",
-            "Plan commits as reviewable work units that keep tests and docs with code.",
-        ),
-    ]
-    .into_iter()
-    .map(|(name, description)| Skill {
-        name: name.to_owned(),
-        description: description.to_owned(),
-    })
-    .collect()
 }
 
 impl SkillManagerApp {
     /// Called once before the first frame.
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        // This is also where you can customize the look and feel of egui using
-        // `cc.egui_ctx.set_visuals` and `cc.egui_ctx.set_fonts`.
-
-        // Load previous app state (if any). Requires the `persistence` feature.
-        if let Some(storage) = cc.storage {
-            let app: Self = eframe::get_value(storage, eframe::APP_KEY).unwrap_or_default();
-            log::debug!(
-                "restored app state: {} skills, selected={:?}",
-                app.skills.len(),
-                app.selected
-            );
-            return app;
-        }
-        Self::default()
+        // Load previous UI state (if any). Requires the `persistence` feature.
+        // The scan itself is never restored: roots are always rescanned below.
+        let mut app: Self = if let Some(storage) = cc.storage {
+            eframe::get_value(storage, eframe::APP_KEY).unwrap_or_default()
+        } else {
+            Self::default()
+        };
+        app.rescan();
+        log::debug!(
+            "app started: {} skills, selected={:?}",
+            app.roots
+                .iter()
+                .map(|root| root.skills.len())
+                .sum::<usize>(),
+            app.selected
+        );
+        app
     }
 
-    /// Skills matching the current search box (case-insensitive substring).
-    fn visible_skills(&self) -> impl Iterator<Item = &Skill> {
-        let query = self.search.trim().to_lowercase();
-        self.skills.iter().filter(move |skill| {
-            query.is_empty()
-                || skill.name.to_lowercase().contains(&query)
-                || skill.description.to_lowercase().contains(&query)
-        })
+    /// Re-runs the scan and drops the selection when it no longer exists.
+    fn rescan(&mut self) {
+        self.roots = skills::scan(&skills::default_roots());
+        self.duplicates = skills::duplicate_names(&self.roots);
+        let selected_gone = self.selected.as_deref().is_some_and(|name| {
+            !self
+                .roots
+                .iter()
+                .flat_map(|root| &root.skills)
+                .any(|skill| skill.name == name)
+        });
+        if selected_gone {
+            self.selected = None;
+        }
+    }
+
+    /// Total number of discovered skills across all roots.
+    fn total_skills(&self) -> usize {
+        self.roots.iter().map(|root| root.skills.len()).sum()
+    }
+
+    /// Whether a skill matches the current search box (case-insensitive).
+    fn matches_query(skill: &InstalledSkill, query: &str) -> bool {
+        query.is_empty()
+            || skill.name.to_lowercase().contains(query)
+            || skill.description.to_lowercase().contains(query)
+    }
+
+    /// Every selected-name match across roots, in sidebar order.
+    fn selected_matches(&self) -> Vec<&InstalledSkill> {
+        let Some(name) = self.selected.as_deref() else {
+            return Vec::new();
+        };
+        self.roots
+            .iter()
+            .flat_map(|root| &root.skills)
+            .filter(|skill| skill.name == name)
+            .collect()
     }
 
     fn top_bar(&mut self, ui: &mut egui::Ui) {
@@ -103,8 +111,26 @@ impl SkillManagerApp {
                 }
             });
 
+            if ui.button("Rescan").clicked() {
+                self.rescan();
+            }
+
             egui::widgets::global_theme_preference_buttons(ui);
         });
+    }
+
+    /// Sidebar label for a skill: stable ASCII markers so no font glyphs are
+    /// required (`[!]` invalid, `[dup]` duplicated name).
+    fn sidebar_label(&self, skill: &InstalledSkill) -> String {
+        let mut label = String::new();
+        if !skill.valid {
+            label.push_str("[!] ");
+        }
+        label.push_str(&skill.name);
+        if self.duplicates.contains(&skill.name) {
+            label.push_str(" [dup]");
+        }
+        label
     }
 
     fn sidebar(&mut self, ui: &mut egui::Ui) {
@@ -116,14 +142,39 @@ impl SkillManagerApp {
                 .desired_width(f32::INFINITY),
         );
         ui.add_space(4.0);
+        ui.label(egui::RichText::new(format!("{} installed", self.total_skills())).weak());
+        ui.add_space(4.0);
 
         egui::ScrollArea::vertical().show(ui, |ui| {
             // Collect the click first so we don't mutate `self` while iterating it.
             let mut clicked: Option<String> = None;
-            for skill in self.visible_skills() {
-                let is_selected = self.selected.as_deref() == Some(skill.name.as_str());
-                if ui.selectable_label(is_selected, &skill.name).clicked() {
-                    clicked = Some(skill.name.clone());
+            let query = self.search.trim().to_lowercase();
+            for root in &self.roots {
+                let mut header = format!("{} ({})", root.label, root.skills.len());
+                if !root.present {
+                    header.push_str(" (not present)");
+                }
+                ui.add_space(4.0);
+                ui.strong(header);
+                if !root.present {
+                    continue;
+                }
+                let mut shown = 0;
+                for skill in &root.skills {
+                    if !Self::matches_query(skill, &query) {
+                        continue;
+                    }
+                    shown += 1;
+                    let is_selected = self.selected.as_deref() == Some(skill.name.as_str());
+                    if ui
+                        .selectable_label(is_selected, self.sidebar_label(skill))
+                        .clicked()
+                    {
+                        clicked = Some(skill.name.clone());
+                    }
+                }
+                if shown == 0 {
+                    ui.label(egui::RichText::new("no matches").weak());
                 }
             }
             if let Some(name) = clicked {
@@ -132,24 +183,90 @@ impl SkillManagerApp {
         });
     }
 
-    fn detail_pane(&mut self, ui: &mut egui::Ui) {
-        let selected = self
-            .selected
-            .as_deref()
-            .and_then(|name| self.skills.iter().find(|skill| skill.name == name));
-
-        match selected {
-            Some(skill) => {
-                ui.heading(&skill.name);
-                ui.add_space(6.0);
-                ui.label(&skill.description);
+    fn detail_pane(&self, ui: &mut egui::Ui) {
+        if self.total_skills() == 0 {
+            ui.heading("No skills found");
+            ui.add_space(6.0);
+            ui.label("No skills were found on this PC. Scanned roots:");
+            for root in &self.roots {
+                ui.label(format!("- {} ({})", root.label, root.path.display()));
             }
-            None => {
-                ui.centered_and_justified(|ui| {
-                    ui.label(egui::RichText::new("Select a skill from the sidebar").weak());
-                });
+            if self.roots.is_empty() {
+                ui.label("- (no scan roots configured)");
+            }
+            return;
+        }
+
+        let matches = self.selected_matches();
+        let Some(skill) = matches.first() else {
+            ui.centered_and_justified(|ui| {
+                ui.label(egui::RichText::new("Select a skill from the sidebar").weak());
+            });
+            return;
+        };
+
+        ui.heading(&skill.name);
+        if !skill.valid {
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new(format!(
+                    "Invalid skill: {}",
+                    skill.invalid_reason.as_deref().unwrap_or("unknown reason")
+                ))
+                .color(egui::Color32::RED)
+                .strong(),
+            );
+        }
+        if self.duplicates.contains(&skill.name) {
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new("Duplicate name: this skill exists in more than one place.")
+                    .color(egui::Color32::YELLOW)
+                    .strong(),
+            );
+            for other in matches.iter().skip(1) {
+                ui.label(format!("- also at {}", other.path.display()));
             }
         }
+        ui.add_space(6.0);
+        ui.label(&skill.description);
+        ui.add_space(8.0);
+        ui.separator();
+
+        egui::Grid::new("skill-detail")
+            .num_columns(2)
+            .spacing([12.0, 4.0])
+            .show(ui, |ui| {
+                ui.label("Root:");
+                ui.label(format!(
+                    "{} ({})",
+                    skill.root_label,
+                    skill.root_path.display()
+                ));
+                ui.end_row();
+                ui.label("Skill path:");
+                ui.label(skill.path.display().to_string());
+                ui.end_row();
+                ui.label("Files:");
+                ui.label(format!("{}", skill.file_count));
+                ui.end_row();
+                ui.label("Size:");
+                ui.label(skills::format_bytes(skill.total_bytes));
+                ui.end_row();
+                ui.label("Modified:");
+                ui.label(skills::format_system_time(skill.modified));
+                ui.end_row();
+                if let Some(author) = skill.author.as_deref() {
+                    ui.label("Author:");
+                    ui.label(author);
+                    ui.end_row();
+                }
+                if let Some(version) = skill.version.as_deref() {
+                    ui.label("Version:");
+                    ui.label(version);
+                    ui.end_row();
+                }
+            });
     }
 }
 
