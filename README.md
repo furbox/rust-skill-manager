@@ -126,5 +126,26 @@ src/install.rs  install flow: tarball at head commit into `~/.agents/skills/<nam
 
 ## Cross-platform builds
 
-There is no cross-compilation setup in this repository yet. The usual approach is to build on each
-OS (locally or in CI with a per-OS build matrix); macOS builds require Apple's toolchain.
+There is no cross-compilation setup in this repository: the supported approach is to build
+on each OS (locally, or in CI with a per-OS build matrix, e.g. GitHub Actions on
+`windows-latest` / `macos-latest` / `ubuntu-latest`). The same `cargo build --release` produces
+a native binary on each platform; macOS builds require Apple's toolchain and cannot be done
+from Windows or Linux.
+
+Per-OS notes (documented, not yet exercised in this project):
+
+- **Windows**: build as usual; the release binary is `target\release\rust-skill-manager.exe`
+  and runs without a console thanks to `windows_subsystem`. For a real installer
+  (Start-menu entry, uninstaller), the usual community tools are `cargo-wix`
+  (MSI) or `cargo-pack`/`cargo-bundle` (NSIS/MSI).
+- **macOS**: install the Xcode Command Line Tools, then `cargo build --release`.
+  Distributing outside the App Store needs signing + notarization (`codesign`, `notarytool`)
+  and a `.dmg`/`.app` bundle (e.g. via `cargo-bundle`); unsigned builds run after a
+  Gatekeeper exception.
+- **Linux**: install a C compiler plus the egui system dependencies
+  (`libgtk-3-dev`, `libxkbcommon-dev` on Debian/Ubuntu, or the equivalent on other
+  distros), then `cargo build --release`. Common distribution formats are `.deb`
+  (e.g. via `cargo-deb`), `.rpm`, AppImage or Flatpak.
+- **Memory**: the first build compiles ~450 dependency crates; on machines (or CI runners)
+  with little free memory, lower parallelism with `cargo build -j N`, or use the
+  `dev-lowmem` profile pattern documented above.
