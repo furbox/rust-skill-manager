@@ -792,8 +792,9 @@ impl SkillManagerApp {
 
     /// Sidebar label for a skill: stable ASCII markers so no font glyphs are
     /// required (`[!]` invalid, `[dup]` duplicated name, `[ok]`/`[upd]`/
-    /// `[err]`/`[chk]` update state, `[--]` untracked).
-    fn sidebar_label(&self, skill: &InstalledSkill) -> String {
+    /// `[err]`/`[chk]` update state, `[--]` untracked), colored by severity
+    /// so broken skills stand out in red and pending updates in gold.
+    fn sidebar_text(&self, skill: &InstalledSkill) -> egui::RichText {
         let mut label = String::new();
         if !skill.valid {
             label.push_str("[!] ");
@@ -806,7 +807,22 @@ impl SkillManagerApp {
         if self.duplicates.contains(&skill.name) {
             label.push_str(" [dup]");
         }
-        label
+        let text = egui::RichText::new(label);
+        let failed = matches!(
+            self.statuses.get(&skill.path),
+            Some(UpdateStatus::Failed(_))
+        );
+        let needs_update = matches!(
+            self.statuses.get(&skill.path),
+            Some(UpdateStatus::UpdateAvailable { .. })
+        );
+        if !skill.valid || failed {
+            text.color(egui::Color32::LIGHT_RED)
+        } else if needs_update || self.duplicates.contains(&skill.name) {
+            text.color(egui::Color32::GOLD)
+        } else {
+            text
+        }
     }
 
     fn sidebar(&mut self, ui: &mut egui::Ui) {
@@ -826,32 +842,50 @@ impl SkillManagerApp {
             let mut clicked: Option<String> = None;
             let query = self.search.trim().to_lowercase();
             for root in &self.roots {
+                // Collapsible section per install root; egui persists the
+                // open/closed state across runs by header id.
+                let updates = root
+                    .skills
+                    .iter()
+                    .filter(|skill| {
+                        matches!(
+                            self.statuses.get(&skill.path),
+                            Some(UpdateStatus::UpdateAvailable { .. })
+                        )
+                    })
+                    .count();
                 let mut header = format!("{} ({})", root.label, root.skills.len());
+                if updates > 0 {
+                    header.push_str(&format!(" · {updates} update(s)"));
+                }
                 if !root.present {
                     header.push_str(" (not present)");
                 }
                 ui.add_space(4.0);
-                ui.strong(header);
-                if !root.present {
-                    continue;
-                }
-                let mut shown = 0;
-                for skill in &root.skills {
-                    if !Self::matches_query(skill, &query) {
-                        continue;
-                    }
-                    shown += 1;
-                    let is_selected = self.selected.as_deref() == Some(skill.name.as_str());
-                    if ui
-                        .selectable_label(is_selected, self.sidebar_label(skill))
-                        .clicked()
-                    {
-                        clicked = Some(skill.name.clone());
-                    }
-                }
-                if shown == 0 {
-                    ui.label(egui::RichText::new("no matches").weak());
-                }
+                egui::CollapsingHeader::new(format!("root:{}", root.path.display()))
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        if !root.present {
+                            return;
+                        }
+                        let mut shown = 0;
+                        for skill in &root.skills {
+                            if !Self::matches_query(skill, &query) {
+                                continue;
+                            }
+                            shown += 1;
+                            let is_selected = self.selected.as_deref() == Some(skill.name.as_str());
+                            if ui
+                                .selectable_label(is_selected, self.sidebar_text(skill))
+                                .clicked()
+                            {
+                                clicked = Some(skill.name.clone());
+                            }
+                        }
+                        if shown == 0 {
+                            ui.label(egui::RichText::new("no matches").weak());
+                        }
+                    });
             }
             if let Some(name) = clicked {
                 self.selected = Some(name);
