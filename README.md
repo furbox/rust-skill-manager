@@ -67,6 +67,15 @@ folder and reports `InstalledWithoutLock` (rescan hint; updates show
 with progress states; rate-limit failures surface the reset message like
 the update check. Rescan runs automatically after every install.
 
+## Appearance
+
+The app ships an "estudio oscuro" theme: graphite window/panel surfaces with a
+desaturated steel-blue accent, roomier spacing, softly rounded windows and
+menus, the Installed detail shown as a card, muted small-caps sidebar headers,
+and a bottom status bar with live counts. It applies to the dark theme only —
+picking Light in the top bar keeps the stock egui look, while Dark (or System
+resolving to dark) gets the studio treatment.
+
 ## Requirements
 
 - Rust toolchain via [rustup](https://rustup.rs) (stable).

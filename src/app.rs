@@ -177,6 +177,9 @@ pub struct SkillManagerApp {
     /// never share (or steal) each other's guard.
     #[serde(skip)]
     apply_in_flight: HashSet<PathBuf>,
+    /// When the last rescan ran; shown in the status bar, never persisted.
+    #[serde(skip)]
+    last_rescan: Option<Instant>,
     /// Skill path awaiting apply confirmation in the modal dialog, if any.
     #[serde(skip)]
     confirm_update: Option<PathBuf>,
@@ -229,6 +232,7 @@ impl Default for SkillManagerApp {
             checked_at: HashMap::new(),
             in_flight: HashSet::new(),
             apply_in_flight: HashSet::new(),
+            last_rescan: None,
             confirm_update: None,
             update_rx: None,
             update_tx: None,
@@ -260,6 +264,7 @@ impl SkillManagerApp {
             Self::default()
         };
         app.rescan();
+        apply_studio_theme(&cc.egui_ctx);
         log::debug!(
             "app started: {} skills, selected={:?}",
             app.roots
@@ -273,6 +278,7 @@ impl SkillManagerApp {
 
     /// Re-runs the scan and drops the selection when it no longer exists.
     fn rescan(&mut self) {
+        self.last_rescan = Some(Instant::now());
         self.roots = skills::scan(&skills::default_roots());
         // The lock only records installs made through the skills CLI; a
         // missing or unreadable lock leaves every skill untracked.
@@ -750,6 +756,64 @@ impl SkillManagerApp {
         self.roots.iter().map(|root| root.skills.len()).sum()
     }
 
+    /// Counts for the status bar: (installed, pending updates, untracked, invalid).
+    fn status_counts(&self) -> (usize, usize, usize, usize) {
+        let mut pending = 0;
+        let mut untracked = 0;
+        let mut invalid = 0;
+        for skill in self.roots.iter().flat_map(|root| &root.skills) {
+            if matches!(
+                self.statuses.get(&skill.path),
+                Some(UpdateStatus::UpdateAvailable { .. })
+            ) {
+                pending += 1;
+            }
+            if skill.tracked.is_none() {
+                untracked += 1;
+            }
+            if !skill.valid {
+                invalid += 1;
+            }
+        }
+        (self.total_skills(), pending, untracked, invalid)
+    }
+
+    /// Human age of the last rescan for the status bar.
+    fn rescan_age(&self) -> String {
+        match self.last_rescan {
+            None => "never".to_owned(),
+            Some(when) => {
+                let secs = when.elapsed().as_secs();
+                if secs < 60 {
+                    "just now".to_owned()
+                } else {
+                    format!("{} min ago", secs / 60)
+                }
+            }
+        }
+    }
+
+    /// Bottom status bar: one-line live summary plus the last-rescan age.
+    fn status_bar(&self, ui: &mut egui::Ui) {
+        let (installed, pending, untracked, invalid) = self.status_counts();
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new(format!(
+                    "{installed} installed · {pending} update(s) pending · {untracked} untracked · {invalid} invalid"
+                ))
+                .small()
+                .weak(),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    egui::RichText::new(format!("last rescan: {}", self.rescan_age()))
+                        .small()
+                        .weak(),
+                );
+            });
+        });
+    }
+
     /// Whether a skill matches the current search box (case-insensitive).
     fn matches_query(skill: &InstalledSkill, query: &str) -> bool {
         query.is_empty()
@@ -817,9 +881,9 @@ impl SkillManagerApp {
             Some(UpdateStatus::UpdateAvailable { .. })
         );
         if !skill.valid || failed {
-            text.color(egui::Color32::LIGHT_RED)
+            text.color(STUDIO_ERROR)
         } else if needs_update || self.duplicates.contains(&skill.name) {
-            text.color(egui::Color32::GOLD)
+            text.color(STUDIO_WARN)
         } else {
             text
         }
@@ -862,7 +926,10 @@ impl SkillManagerApp {
                     header.push_str(" (not present)");
                 }
                 ui.add_space(4.0);
-                egui::CollapsingHeader::new(format!("root:{}", root.path.display()))
+                // Muted small-caps-style header (size/weight only, no custom
+                // fonts); the id salt keeps the open state persisted by egui.
+                egui::CollapsingHeader::new(egui::RichText::new(header).small().weak())
+                    .id_salt(format!("root:{}", root.path.display()))
                     .default_open(true)
                     .show(ui, |ui| {
                         if !root.present {
@@ -936,7 +1003,7 @@ impl SkillManagerApp {
                     "Invalid skill: {}",
                     skill.invalid_reason.as_deref().unwrap_or("unknown reason")
                 ))
-                .color(egui::Color32::RED)
+                .color(STUDIO_ERROR)
                 .strong(),
             );
         }
@@ -944,7 +1011,7 @@ impl SkillManagerApp {
             ui.add_space(4.0);
             ui.label(
                 egui::RichText::new("Duplicate name: this skill exists in more than one place.")
-                    .color(egui::Color32::YELLOW)
+                    .color(STUDIO_WARN)
                     .strong(),
             );
             for other in &other_copies {
@@ -1448,6 +1515,54 @@ fn preview_candidate(
     })
 }
 
+/// Muted status tones for the estudio oscuro palette: a softened red for
+/// broken skills and a muted amber for pending updates/duplicates, so the
+/// sidebar markers sit well on graphite instead of glaring pure-bright.
+const STUDIO_ERROR: egui::Color32 = egui::Color32::from_rgb(224, 108, 92);
+const STUDIO_WARN: egui::Color32 = egui::Color32::from_rgb(217, 164, 65);
+
+/// "Estudio oscuro": a dark editor-like theme (think Zed/VS Code).
+///
+/// Tunes `Visuals::dark()` field by field — never built from scratch — and
+/// installs it as the *dark* style only (`style_mut_of(Theme::Dark)`), so
+/// the top-bar theme toggle keeps working: Light stays stock egui, while
+/// Dark (or a System preference that resolves to dark) gets the studio
+/// treatment. Called once from [`SkillManagerApp::new`]; switching themes
+/// afterwards just flips between the stock light style and this one.
+fn apply_studio_theme(ctx: &egui::Context) {
+    // Graphite surfaces with a desaturated steel-blue accent (#6E9BB8),
+    // quieted to a dark slate (#355870) where it fills selections and
+    // pressed widgets.
+    const WINDOW_FILL: egui::Color32 = egui::Color32::from_rgb(0x1E, 0x1E, 0x24);
+    const PANEL_FILL: egui::Color32 = egui::Color32::from_rgb(0x25, 0x25, 0x2E);
+    const EXTREME_FILL: egui::Color32 = egui::Color32::from_rgb(0x16, 0x16, 0x1C);
+    const FAINT_FILL: egui::Color32 = egui::Color32::from_rgb(0x21, 0x21, 0x29);
+    const SEPARATOR: egui::Color32 = egui::Color32::from_rgb(0x3A, 0x3A, 0x46);
+    const ACCENT: egui::Color32 = egui::Color32::from_rgb(0x6E, 0x9B, 0xB8);
+    const ACCENT_DARK: egui::Color32 = egui::Color32::from_rgb(0x35, 0x58, 0x70);
+    ctx.style_mut_of(egui::Theme::Dark, |style| {
+        let visuals = &mut style.visuals;
+        visuals.window_fill = WINDOW_FILL;
+        visuals.panel_fill = PANEL_FILL;
+        visuals.extreme_bg_color = EXTREME_FILL;
+        visuals.faint_bg_color = FAINT_FILL;
+        visuals.window_stroke = egui::Stroke::new(1.0, SEPARATOR);
+        visuals.window_corner_radius = egui::CornerRadius::same(6);
+        visuals.menu_corner_radius = egui::CornerRadius::same(6);
+        visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, SEPARATOR);
+        visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, ACCENT);
+        visuals.widgets.active.bg_fill = ACCENT_DARK;
+        visuals.widgets.active.bg_stroke = egui::Stroke::new(1.0, ACCENT);
+        visuals.selection.bg_fill = ACCENT_DARK;
+        visuals.selection.stroke = egui::Stroke::new(1.0, egui::Color32::from_rgb(186, 208, 224));
+        visuals.hyperlink_color = ACCENT;
+        visuals.warn_fg_color = STUDIO_WARN;
+        visuals.error_fg_color = STUDIO_ERROR;
+        style.spacing.item_spacing = egui::vec2(10.0, 6.0);
+        style.spacing.button_padding = egui::vec2(10.0, 4.0);
+    });
+}
+
 /// First 7 characters of a commit SHA for compact display.
 fn short_sha(sha: &str) -> String {
     sha.chars().take(7).collect()
@@ -1465,6 +1580,9 @@ impl eframe::App for SkillManagerApp {
         self.poll_discover();
         egui::Panel::top("top_panel").show(ui, |ui| self.top_bar(ui));
 
+        // Live summary; the panel draws its own separator line above the bar.
+        egui::Panel::bottom("status_bar").show(ui, |ui| self.status_bar(ui));
+
         egui::Panel::left("sidebar")
             .default_size(260.0)
             .resizable(true)
@@ -1472,7 +1590,19 @@ impl eframe::App for SkillManagerApp {
 
         // The central panel is the region left after adding top/bottom and side panels.
         egui::CentralPanel::default().show(ui, |ui| match self.view {
-            View::Installed => self.detail_pane(ui),
+            View::Installed => {
+                // Detail pane as a card: panel fill, 1px subtle stroke,
+                // 8px rounding, 16px inner margin. The Discover view keeps
+                // its own layout and only inherits the theme.
+                let fill = ui.style().visuals.panel_fill;
+                let stroke = ui.style().visuals.window_stroke;
+                egui::Frame::new()
+                    .fill(fill)
+                    .stroke(stroke)
+                    .corner_radius(egui::CornerRadius::same(8))
+                    .inner_margin(16)
+                    .show(ui, |ui| self.detail_pane(ui));
+            }
             View::Discover => self.discover_pane(ui),
         });
     }
