@@ -467,6 +467,46 @@ fn dir_stats(dir: &Path) -> (u64, u64) {
     (file_count, total_bytes)
 }
 
+/// Moves an installed skill folder from `src` into `dest_root`.
+///
+/// The folder keeps its name (`src`'s final component, which must exist);
+/// refuses when `dest_root` already contains that name. A plain
+/// `fs::rename` performs the move with no copy fallback: both roots live
+/// under the user profile on the same volume, so a cross-device move
+/// cannot happen in normal use and a copy would risk leaving two halves
+/// behind instead of failing loudly.
+///
+/// Returns the new location on success; errors name both paths (or the
+/// existing destination) and move nothing. Lock entries are name-keyed,
+/// so no lock edit is needed — [`crate::lockfile::attach_lock`] re-joins
+/// on the next rescan.
+pub fn move_skill_dir(src: &Path, dest_root: &Path) -> Result<PathBuf, String> {
+    let Some(name) = src.file_name().map(|name| name.to_owned()) else {
+        return Err(format!(
+            "cannot move skill: {} has no folder name",
+            src.display()
+        ));
+    };
+    let name_str = name.to_string_lossy();
+    let dest = dest_root.join(name.as_os_str());
+    if dest.exists() {
+        return Err(format!(
+            "cannot move {}: {} already exists in {}",
+            src.display(),
+            name_str,
+            dest_root.display()
+        ));
+    }
+    std::fs::rename(src, &dest).map_err(|error| {
+        format!(
+            "cannot move {} to {}: {error}",
+            src.display(),
+            dest.display()
+        )
+    })?;
+    Ok(dest)
+}
+
 /// Returns the skill names that appear more than once across all roots.
 ///
 /// Counts every discovered skill, whether valid or not, since a repeated
@@ -554,6 +594,84 @@ mod tests {
 
     fn cleanup(path: &Path) {
         let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn move_skill_dir_should_relocate_the_folder_with_contents_intact() {
+        let first = temp_root("move-src");
+        let second = temp_root("move-dst");
+        let src = write_skill_md(
+            &first,
+            "move-me",
+            "---\nname: move-me\ndescription: portable\n---\n",
+        );
+        std::fs::write(src.join("extra.md"), "extra\n").unwrap();
+
+        let dest = move_skill_dir(&src, &second).unwrap();
+
+        assert_eq!(dest, second.join("move-me"));
+        assert!(!src.exists(), "the source folder must be gone after rename");
+        assert!(dest.join("SKILL.md").is_file());
+        assert_eq!(
+            std::fs::read_to_string(dest.join("extra.md")).unwrap(),
+            "extra\n"
+        );
+        let roots = scan(&[first.clone(), second.clone()]);
+        let found: Vec<_> = roots
+            .iter()
+            .flat_map(|root| &root.skills)
+            .filter(|skill| skill.name == "move-me")
+            .collect();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].root_path, second);
+        cleanup(&first);
+        cleanup(&second);
+    }
+
+    #[test]
+    fn move_skill_dir_should_refuse_when_the_destination_name_exists() {
+        let first = temp_root("move-clash-src");
+        let second = temp_root("move-clash-dst");
+        let src = write_skill_md(
+            &first,
+            "clash",
+            "---\nname: clash\ndescription: source copy\n---\n",
+        );
+        write_skill_md(
+            &second,
+            "clash",
+            "---\nname: clash\ndescription: destination copy\n---\n",
+        );
+
+        let err = move_skill_dir(&src, &second).unwrap_err();
+
+        assert!(
+            err.contains("already exists"),
+            "refusal must name the clash: {err}"
+        );
+        assert!(
+            src.join("SKILL.md").is_file(),
+            "nothing must move on refusal"
+        );
+        assert_eq!(
+            std::fs::read_to_string(second.join("clash").join("SKILL.md")).unwrap(),
+            "---\nname: clash\ndescription: destination copy\n---\n"
+        );
+        cleanup(&first);
+        cleanup(&second);
+    }
+
+    #[test]
+    fn move_skill_dir_should_fail_for_a_missing_source() {
+        let first = temp_root("move-missing");
+        let second = temp_root("move-missing-dst");
+        let missing = first.join("no-such-skill");
+
+        let err = move_skill_dir(&missing, &second).unwrap_err();
+
+        assert!(!err.is_empty(), "a missing source must fail with a reason");
+        cleanup(&first);
+        cleanup(&second);
     }
 
     #[test]

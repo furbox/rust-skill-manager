@@ -28,6 +28,21 @@ enum View {
     Discover,
 }
 
+/// Pending move confirmation modal.
+#[derive(Debug, Clone)]
+struct MoveConfirm {
+    /// Skill name (selection stays by name; it resolves to the new location).
+    name: String,
+    /// Current skill folder.
+    src: PathBuf,
+    /// Destination root the folder moves into.
+    dest_root: PathBuf,
+    /// Full destination folder (`dest_root` + folder name).
+    dest: PathBuf,
+    /// Tracking after the move, computed like `attach_lock`.
+    will_be_tracked: bool,
+}
+
 /// Search state of the Discover view; results live in `discover_results`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 enum DiscoverSearch {
@@ -106,11 +121,18 @@ enum InstallState {
     /// Files installed and the lock entry added; carries the folder.
     Done(String),
     /// Files installed but the lock write failed; the folder stays put.
+    /// `key` + `entry` are the retry payload for `lockfile::add_entry`.
     DoneWithoutLock {
         /// Skill folder now in place.
         folder: PathBuf,
         /// Why the lock entry is missing.
         reason: String,
+        /// Lock key the entry would be stored under.
+        key: String,
+        /// Prepared lock entry for the retry (boxed: the other variants
+        /// hold only a string or nothing, so an inline entry would balloon
+        /// the enum).
+        entry: Box<lockfile::NewLockEntry>,
     },
     /// The install failed; carries the reason.
     Failed(String),
@@ -124,6 +146,10 @@ enum DiscoverMsg {
     Previewed(String, Result<PreviewOutcome, String>),
     /// An install finished for one hit id.
     Installed(String, Result<InstallOutcome, String>),
+    /// A lock-write retry finished for one skill folder.
+    LockRetried(PathBuf, Result<(), String>),
+    /// A skill move finished for one source folder.
+    SkillMoved(PathBuf, Result<PathBuf, String>),
 }
 
 /// Outcome of the select worker: ready to preview, or choices to offer.
@@ -219,6 +245,23 @@ pub struct SkillManagerApp {
     /// Shared sender cloned by each Discover worker thread.
     #[serde(skip)]
     discover_tx: Option<mpsc::Sender<DiscoverMsg>>,
+    /// Folders with a lock-retry worker currently running; one retry in
+    /// flight per path so repeated clicks never spawn duplicate threads.
+    #[serde(skip)]
+    lock_retry_in_flight: HashSet<PathBuf>,
+    /// Last lock-retry failure per skill folder; never persisted.
+    #[serde(skip)]
+    lock_retry_error: HashMap<PathBuf, String>,
+    /// Folders with a move worker currently running; one move in flight
+    /// per path so repeated clicks never spawn duplicate threads.
+    #[serde(skip)]
+    move_in_flight: HashSet<PathBuf>,
+    /// Last move failure per source folder; never persisted.
+    #[serde(skip)]
+    move_error: HashMap<PathBuf, String>,
+    /// Skill move awaiting confirmation in the modal dialog, if any.
+    #[serde(skip)]
+    move_confirm: Option<MoveConfirm>,
 }
 
 impl Default for SkillManagerApp {
@@ -246,6 +289,11 @@ impl Default for SkillManagerApp {
             install_states: HashMap::new(),
             discover_rx: None,
             discover_tx: None,
+            lock_retry_in_flight: HashSet::new(),
+            lock_retry_error: HashMap::new(),
+            move_in_flight: HashSet::new(),
+            move_error: HashMap::new(),
+            move_confirm: None,
         };
         // A synchronous scan stays simple and fast enough for ~50 skills.
         app.rescan();
@@ -568,6 +616,97 @@ impl SkillManagerApp {
         });
     }
 
+    /// Retries the lock write for a skill installed without its entry.
+    ///
+    /// Runs `lockfile::add_entry` with the carried `key` + `entry` on a
+    /// worker thread so the UI never blocks, then asks egui for a repaint
+    /// when the result arrives. Does nothing when a retry for that folder
+    /// is already running: one retry in flight per path.
+    fn start_lock_retry(
+        &mut self,
+        folder: &Path,
+        key: &str,
+        entry: &lockfile::NewLockEntry,
+        ctx: &egui::Context,
+    ) {
+        // `insert` returns false when the path is already present: one
+        // in-flight retry per skill, no duplicate threads.
+        if !self.lock_retry_in_flight.insert(folder.to_path_buf()) {
+            return;
+        }
+        if self.discover_tx.is_none() {
+            let (tx, rx) = mpsc::channel();
+            self.discover_tx = Some(tx);
+            self.discover_rx = Some(rx);
+        }
+        let Some(tx) = self.discover_tx.clone() else {
+            // Unreachable after the creation above; release the path if hit.
+            self.lock_retry_in_flight.remove(folder);
+            return;
+        };
+        let Some(lock_path) = lockfile::lock_path() else {
+            self.lock_retry_in_flight.remove(folder);
+            self.lock_retry_error.insert(
+                folder.to_path_buf(),
+                "cannot locate the skill lock file".to_owned(),
+            );
+            return;
+        };
+        self.lock_retry_error.remove(folder);
+        let folder = folder.to_path_buf();
+        let key = key.to_owned();
+        let entry = entry.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let result = lockfile::add_entry(&lock_path, &key, entry);
+            let _ = tx.send(DiscoverMsg::LockRetried(folder, result));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Moves a skill folder into another root on a worker thread.
+    ///
+    /// Runs `skills::move_skill_dir` off the UI thread, then asks egui for
+    /// a repaint when the result arrives. The confirmation modal (source
+    /// → destination plus the tracking consequence) is the explicit user
+    /// consent for this rename. Does nothing when a move for that folder
+    /// is already running: one move in flight per path.
+    fn start_move(&mut self, confirm: &MoveConfirm, ctx: &egui::Context) {
+        // `insert` returns false when the path is already present: one
+        // in-flight move per skill, no duplicate threads.
+        if !self.move_in_flight.insert(confirm.src.clone()) {
+            return;
+        }
+        if self.discover_tx.is_none() {
+            let (tx, rx) = mpsc::channel();
+            self.discover_tx = Some(tx);
+            self.discover_rx = Some(rx);
+        }
+        let Some(tx) = self.discover_tx.clone() else {
+            // Unreachable after the creation above; release the path if hit.
+            self.move_in_flight.remove(&confirm.src);
+            return;
+        };
+        self.move_error.remove(&confirm.src);
+        let confirm = confirm.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let result = skills::move_skill_dir(&confirm.src, &confirm.dest_root);
+            let _ = tx.send(DiscoverMsg::SkillMoved(confirm.src, result));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Whether the lock holds an entry for `name` (the move consequence).
+    ///
+    /// Read from disk so the answer matches what `attach_lock` will join
+    /// after the rescan; an unreadable or missing lock counts as no entry.
+    fn lock_has_entry(name: &str) -> bool {
+        lockfile::lock_path()
+            .and_then(|path| lockfile::load_skill_lock(&path).ok().flatten())
+            .is_some_and(|lock| lock.skills.contains_key(name))
+    }
+
     /// Moves finished Discover results into state (polled each frame).
     ///
     /// Stale preview results (for a hit that is no longer selected) are
@@ -629,13 +768,62 @@ impl SkillManagerApp {
                             .insert(id, InstallState::Done(folder.display().to_string()));
                         installed = true;
                     }
-                    Ok(InstallOutcome::InstalledWithoutLock { folder, reason }) => {
-                        self.install_states
-                            .insert(id, InstallState::DoneWithoutLock { folder, reason });
+                    Ok(InstallOutcome::InstalledWithoutLock {
+                        folder,
+                        reason,
+                        key,
+                        entry,
+                    }) => {
+                        self.install_states.insert(
+                            id,
+                            InstallState::DoneWithoutLock {
+                                folder,
+                                reason,
+                                key,
+                                entry,
+                            },
+                        );
                         installed = true;
                     }
                     Err(reason) => {
                         self.install_states.insert(id, InstallState::Failed(reason));
+                    }
+                },
+                DiscoverMsg::LockRetried(folder, result) => {
+                    self.lock_retry_in_flight.remove(&folder);
+                    match result {
+                        Ok(()) => {
+                            // The lock now holds the carried entry: rescan so
+                            // the skill joins as tracked, and mark the
+                            // install done so the retry button goes away.
+                            self.lock_retry_error.remove(&folder);
+                            let done = InstallState::Done(folder.display().to_string());
+                            for state in self.install_states.values_mut() {
+                                if matches!(state, InstallState::DoneWithoutLock { folder: f, .. } if *f == folder)
+                                {
+                                    *state = done.clone();
+                                }
+                            }
+                            self.rescan();
+                        }
+                        Err(reason) => {
+                            self.lock_retry_error.insert(folder, reason);
+                        }
+                    }
+                }
+                DiscoverMsg::SkillMoved(src, result) => match result {
+                    Ok(_dest) => {
+                        // Selection stays by name, so it resolves to the new
+                        // location on its own; rescan to show it there.
+                        self.move_in_flight.remove(&src);
+                        self.move_error.remove(&src);
+                        self.move_confirm = None;
+                        self.rescan();
+                    }
+                    Err(reason) => {
+                        self.move_in_flight.remove(&src);
+                        self.move_error.insert(src, reason);
+                        self.move_confirm = None;
                     }
                 },
             }
@@ -1180,6 +1368,172 @@ impl SkillManagerApp {
                 }
             }
         }
+        self.retry_section(ui, &skill);
+        self.move_section(ui, &skill);
+        self.move_modal(ui);
+    }
+
+    /// "Retry lock write" for a skill installed without its lock entry.
+    ///
+    /// Shown in the detail pane when the last install result for the
+    /// selected skill is `InstalledWithoutLock` (matched by folder, which
+    /// survives the post-install rescan). The worker retries
+    /// `lockfile::add_entry` with the carried data; success rescans so the
+    /// skill joins as tracked, failure shows a `Failed`-style message.
+    fn retry_section(&mut self, ui: &mut egui::Ui, skill: &InstalledSkill) {
+        // The install ran in the Discover view keyed by hit id; the folder
+        // is the join key that survives the rescan into this pane.
+        let pending = self
+            .install_states
+            .values()
+            .filter_map(|state| match state {
+                InstallState::DoneWithoutLock {
+                    folder,
+                    reason,
+                    key,
+                    entry,
+                } if *folder == skill.path => Some((reason.clone(), key.clone(), entry.clone())),
+                _ => None,
+            })
+            .next();
+        let Some((reason, key, entry)) = pending else {
+            return;
+        };
+        // A retried entry already joined by `attach_lock` hides this
+        // section; the install state flips to `Done` on success anyway.
+        if skill.tracked.is_some() {
+            return;
+        }
+        ui.add_space(8.0);
+        ui.separator();
+        ui.strong("Lock entry missing");
+        ui.label(&reason);
+        if let Some(failed) = self.lock_retry_error.get(&skill.path) {
+            ui.label(egui::RichText::new(format!("retry failed: {failed}")).color(STUDIO_ERROR));
+        }
+        let retrying = self.lock_retry_in_flight.contains(&skill.path);
+        let label = if retrying {
+            "Retrying…"
+        } else {
+            "Retry lock write"
+        };
+        if ui
+            .add_enabled(!retrying, egui::Button::new(label))
+            .clicked()
+        {
+            let ctx = ui.ctx().clone();
+            self.start_lock_retry(&skill.path, &key, &entry, &ctx);
+        }
+    }
+
+    /// "Move to…" an installed skill between configured roots.
+    ///
+    /// One button per other root (only when 2+ roots are configured);
+    /// clicking opens the confirmation modal. The button is disabled while
+    /// the skill has any in-flight check, apply, lock retry or move, plus
+    /// while any install runs (installs land new folders, so moving then
+    /// would race the rescan).
+    fn move_section(&mut self, ui: &mut egui::Ui, skill: &InstalledSkill) {
+        if self.roots.len() < 2 {
+            return;
+        }
+        let destinations: Vec<(String, PathBuf)> = self
+            .roots
+            .iter()
+            .filter(|root| root.path != skill.root_path && root.present)
+            .map(|root| (root.label.clone(), root.path.clone()))
+            .collect();
+        if destinations.is_empty() {
+            return;
+        }
+        ui.add_space(8.0);
+        ui.separator();
+        ui.strong("Location");
+        ui.label(format!("Current root: {}", skill.root_label));
+        if let Some(failed) = self.move_error.get(&skill.path) {
+            ui.label(egui::RichText::new(format!("move failed: {failed}")).color(STUDIO_ERROR));
+        }
+        let busy = self.in_flight.contains(&skill.path)
+            || self.apply_in_flight.contains(&skill.path)
+            || self.lock_retry_in_flight.contains(&skill.path)
+            || self.move_in_flight.contains(&skill.path)
+            || self
+                .install_states
+                .values()
+                .any(|state| matches!(state, InstallState::Installing));
+        if self.move_in_flight.contains(&skill.path) {
+            ui.label("Moving…");
+            return;
+        }
+        for (label, dest_root) in destinations {
+            if ui
+                .add_enabled(!busy, egui::Button::new(format!("Move to {label}…")))
+                .clicked()
+            {
+                let name = skill.name.clone();
+                let file_name = skill.path.file_name().unwrap_or_default().to_owned();
+                let dest = dest_root.join(file_name);
+                // Same consequence `attach_lock` computes: entries are
+                // name-keyed, so moving into the lock target root tracks
+                // the skill exactly when an entry exists for the name.
+                let will_be_tracked =
+                    lockfile::is_agents_skills_root(&dest_root) && Self::lock_has_entry(&name);
+                self.move_confirm = Some(MoveConfirm {
+                    name,
+                    src: skill.path.clone(),
+                    dest_root,
+                    dest,
+                    will_be_tracked,
+                });
+            }
+        }
+    }
+
+    /// Move confirmation modal: source → destination plus the tracking
+    /// consequence. Opening it and clicking Move is the explicit user
+    /// consent for the rename.
+    fn move_modal(&mut self, ui: &mut egui::Ui) {
+        let Some(confirm) = self.move_confirm.clone() else {
+            return;
+        };
+        let mut close = false;
+        let mut apply = false;
+        egui::Window::new(format!("Move {}", confirm.name))
+            .collapsible(false)
+            .resizable(false)
+            .show(ui.ctx(), |ui| {
+                ui.label(format!("From: {}", confirm.src.display()));
+                ui.label(format!("To: {}", confirm.dest.display()));
+                ui.add_space(4.0);
+                if confirm.will_be_tracked {
+                    ui.label("This skill will be tracked (a lock entry exists for this name).");
+                } else {
+                    ui.label("This skill will be untracked (no lock entry). Updates will show \"untracked\" until an entry is added.");
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(egui::RichText::new("Move").color(egui::Color32::WHITE))
+                                .fill(egui::Color32::DARK_RED),
+                        )
+                        .clicked()
+                    {
+                        apply = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        close = true;
+                    }
+                });
+            });
+        if apply {
+            close = true;
+            let ctx = ui.ctx().clone();
+            self.start_move(&confirm, &ctx);
+        }
+        if close {
+            self.move_confirm = None;
+        }
     }
 
     /// Discover view: search box, results, preview and install confirmation.
@@ -1367,7 +1721,7 @@ impl SkillManagerApp {
                         .color(egui::Color32::GREEN),
                 );
             }
-            Some(InstallState::DoneWithoutLock { folder, reason }) => {
+            Some(InstallState::DoneWithoutLock { folder, reason, .. }) => {
                 ui.label(
                     egui::RichText::new(format!("Installed to {} but: {reason}", folder.display()))
                         .color(egui::Color32::YELLOW),

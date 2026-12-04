@@ -135,7 +135,9 @@ pub fn attach_lock(roots: &mut [SkillRoot], lock: Option<&SkillLock>) {
 /// Whether `path` is the `.agents/skills` root the lock installs into.
 ///
 /// Compares the last two path components so the check works on any OS.
-fn is_agents_skills_root(path: &Path) -> bool {
+/// Shared with the move flow ([`crate::skills::move_skill_dir`] UI), which
+/// must compute the same tracking consequence as [`attach_lock`].
+pub(crate) fn is_agents_skills_root(path: &Path) -> bool {
     let mut parts = path.components().rev();
     match (parts.next(), parts.next()) {
         (Some(last), Some(prev)) => last.as_os_str() == "skills" && prev.as_os_str() == ".agents",
@@ -205,7 +207,7 @@ static LOCK_WRITE: Mutex<()> = Mutex::new(());
 ///
 /// Same keys the `skills` CLI writes, so the app and the CLI keep sharing
 /// one source of truth; both dates are the install moment.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewLockEntry {
     /// Source repository as `owner/repo`.
     pub source: String,

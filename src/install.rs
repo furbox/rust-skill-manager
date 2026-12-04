@@ -26,11 +26,20 @@ pub enum InstallOutcome {
     /// Files installed but the lock write failed: the folder stays in
     /// place (it must NOT be deleted) and `reason` tells the user to
     /// rescan — updates will show "untracked" until the entry is added.
+    ///
+    /// `key` + `entry` carry everything [`crate::lockfile::add_entry`]
+    /// needs for the "Retry lock write" repair path, so a retry never
+    /// re-derives data from disk.
     InstalledWithoutLock {
         /// Skill folder now in place under the destination root.
         folder: PathBuf,
         /// Why the lock entry is missing.
         reason: String,
+        /// Lock key the entry would be stored under (frontmatter name).
+        key: String,
+        /// Prepared lock entry for the retry (boxed: the other variant
+        /// holds only a path, so an inline entry would balloon the enum).
+        entry: Box<NewLockEntry>,
     },
 }
 
@@ -145,7 +154,7 @@ fn install_skill_with_download(
         updated_at: now,
         plugin_name: hit.skill_id.clone(),
     };
-    match lockfile::add_entry(lock_path, &key, new_entry) {
+    match lockfile::add_entry(lock_path, &key, new_entry.clone()) {
         Ok(()) => Ok(InstallOutcome::Installed { folder: dest }),
         Err(reason) => Ok(InstallOutcome::InstalledWithoutLock {
             folder: dest,
@@ -153,6 +162,8 @@ fn install_skill_with_download(
                 "installed but the lock entry is missing: {reason}; \
                  rescan to see it — updates will show \"untracked\" until the entry is added"
             ),
+            key,
+            entry: Box::new(new_entry),
         }),
     }
 }
@@ -411,13 +422,99 @@ mod tests {
         )
         .unwrap();
 
-        let InstallOutcome::InstalledWithoutLock { folder, reason } = outcome else {
+        let InstallOutcome::InstalledWithoutLock { folder, reason, .. } = outcome else {
             panic!("expected InstalledWithoutLock, got {outcome:?}");
         };
         assert!(folder.join("SKILL.md").is_file());
         assert!(
             !reason.is_empty(),
             "the reason must tell the user what is missing"
+        );
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn retry_data_should_carry_source_commit_and_paths_for_a_failed_lock_write() {
+        let dir = temp_dir("retry-carry");
+        let dest_root = dir.join("skills");
+        // No lock file at all: the folder still lands, flagged as untracked.
+        let lock_path = dir.join("missing-skill-lock.json");
+
+        let outcome = install_skill_with_download(
+            &test_hit(),
+            "skills/new-skill/",
+            "abc123",
+            &dest_root,
+            &lock_path,
+            fake_download,
+        )
+        .unwrap();
+
+        // WHY: after InstalledWithoutLock there is no repair path, so the
+        // outcome must carry everything `add_entry` needs for a retry.
+        let InstallOutcome::InstalledWithoutLock {
+            folder,
+            reason: _,
+            key,
+            entry,
+        } = outcome
+        else {
+            panic!("expected InstalledWithoutLock, got {outcome:?}");
+        };
+        assert_eq!(key, "new-skill");
+        assert_eq!(entry.source, "owner-a/repo-a");
+        assert_eq!(entry.source_type, "github");
+        assert_eq!(entry.source_url, "https://github.com/owner-a/repo-a.git");
+        assert_eq!(entry.commit, "abc123");
+        assert_eq!(entry.skill_path, "skills/new-skill/SKILL.md");
+        assert_eq!(entry.plugin_name, "new-skill");
+        assert!(!entry.skill_folder_hash.is_empty());
+        assert!(!entry.installed_at.is_empty());
+        assert_eq!(entry.installed_at, entry.updated_at);
+        assert!(folder.join("SKILL.md").is_file());
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn retry_add_entry_should_track_the_skill_after_a_failed_lock_write() {
+        let dir = temp_dir("retry-join");
+        let dest_root = dir.join("skills");
+        let bad_lock = dir.join("missing-skill-lock.json");
+        let good_lock = dir.join(".skill-lock.json");
+        std::fs::write(&good_lock, EMPTY_LOCK_FIXTURE).unwrap();
+
+        let outcome = install_skill_with_download(
+            &test_hit(),
+            "skills/new-skill/",
+            "abc123",
+            &dest_root,
+            &bad_lock,
+            fake_download,
+        )
+        .unwrap();
+        let InstallOutcome::InstalledWithoutLock { key, entry, .. } = outcome else {
+            panic!("expected InstalledWithoutLock, got {outcome:?}");
+        };
+
+        // WHY: the retry is just `add_entry` with the carried data; it must
+        // succeed into a valid lock and join the installed skill as tracked.
+        crate::lockfile::add_entry(&good_lock, &key, *entry).unwrap();
+        let lock = crate::lockfile::load_skill_lock(&good_lock)
+            .unwrap()
+            .unwrap();
+        let mut roots = crate::skills::scan(std::slice::from_ref(&dest_root));
+        // The scan root is a temp dir, not `.agents/skills`, so join it
+        // manually the way `attach_lock` would for the real target root.
+        for root in roots.iter_mut() {
+            for skill in root.skills.iter_mut() {
+                if skill.name == key {
+                    skill.tracked = lock.skills.get(&key).cloned();
+                }
+            }
+        }
+        assert!(
+            roots[0].skills.iter().any(|skill| skill.tracked.is_some()),
+            "the retried entry must join the installed skill as tracked"
         );
         cleanup(&dir);
     }
