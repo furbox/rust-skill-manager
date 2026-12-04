@@ -54,6 +54,40 @@ pub fn compare_commits(installed: &str, head: &str) -> UpdateStatus {
     }
 }
 
+/// Formats a Unix reset timestamp as UTC `HH:MM`.
+///
+/// Pure day-clock arithmetic (`rem_euclid` keeps negative inputs in range),
+/// so the rate-limit message stays testable without a date library.
+pub fn format_reset_utc(reset_unix: i64) -> String {
+    let day_secs = reset_unix.rem_euclid(86_400);
+    format!("{:02}:{:02}", day_secs / 3600, (day_secs % 3600) / 60)
+}
+
+/// Builds the reset-aware reason for a GitHub API HTTP failure.
+///
+/// When the server answers 403/429 with an `x-ratelimit-reset` header (Unix
+/// seconds), the reset time is included so the user knows when to retry;
+/// every other case delegates to [`http_error_message`], so the plain
+/// retry message is kept when the header is absent.
+pub fn rate_limit_message(
+    status: u16,
+    rate_remaining: Option<&str>,
+    rate_reset: Option<&str>,
+) -> String {
+    match status {
+        403 | 429 => match rate_reset.and_then(|raw| raw.parse::<i64>().ok()) {
+            Some(reset) => {
+                format!(
+                    "GitHub API rate limit reached, resets at {} UTC",
+                    format_reset_utc(reset)
+                )
+            }
+            None => http_error_message(status, rate_remaining),
+        },
+        _ => http_error_message(status, rate_remaining),
+    }
+}
+
 /// Maps a GitHub API HTTP failure to a human-readable reason.
 ///
 /// `rate_remaining` is the `x-ratelimit-remaining` response header when the
@@ -69,36 +103,42 @@ pub fn http_error_message(status: u16, rate_remaining: Option<&str>) -> String {
     }
 }
 
-/// Checks every skill against its upstream head via `resolver`.
+/// Checks one skill against its upstream head via `resolver`.
 ///
 /// Only lock entries with `source_type == "github"` are checked; other
 /// source kinds cannot be resolved here and report [`UpdateStatus::Failed`].
 /// Skills without a lock entry report [`UpdateStatus::Untracked`] without
 /// touching the resolver, so this runs without network in tests.
+pub fn check_one(skill: &InstalledSkill, resolver: &dyn HeadResolver) -> UpdateStatus {
+    match skill.tracked.as_ref() {
+        None => UpdateStatus::Untracked,
+        Some(entry) if entry.source_type != "github" => UpdateStatus::Failed(format!(
+            "unsupported source type `{}` for `{}`",
+            entry.source_type, entry.source
+        )),
+        Some(entry) => match resolver.head_commit(&entry.source) {
+            Ok(head) => compare_commits(&entry.commit, &head),
+            Err(reason) => UpdateStatus::Failed(reason),
+        },
+    }
+}
+
+/// Checks every skill against its upstream head via `resolver`.
 ///
-/// Results are keyed by the skill directory, not by name: a name duplicated
-/// across roots keeps one result per copy, so the tracked copy's result is
-/// never overwritten by the untracked one.
+/// Delegates each skill to [`check_one`]; results are keyed by the skill
+/// directory, not by name: a name duplicated across roots keeps one result
+/// per copy, so the tracked copy's result is never overwritten by the
+/// untracked one.
+// WHY: the app checks one skill at a time now, so only the tests call this;
+// it stays as the batch contract with its behavior pinned by those tests.
+#[expect(dead_code)]
 pub fn check_all(
     skills: &[InstalledSkill],
     resolver: &dyn HeadResolver,
 ) -> Vec<(PathBuf /* skill directory */, UpdateStatus)> {
     skills
         .iter()
-        .map(|skill| {
-            let status = match skill.tracked.as_ref() {
-                None => UpdateStatus::Untracked,
-                Some(entry) if entry.source_type != "github" => UpdateStatus::Failed(format!(
-                    "unsupported source type `{}` for `{}`",
-                    entry.source_type, entry.source
-                )),
-                Some(entry) => match resolver.head_commit(&entry.source) {
-                    Ok(head) => compare_commits(&entry.commit, &head),
-                    Err(reason) => UpdateStatus::Failed(reason),
-                },
-            };
-            (skill.path.clone(), status)
-        })
+        .map(|skill| (skill.path.clone(), check_one(skill, resolver)))
         .collect()
 }
 
@@ -161,9 +201,10 @@ impl GitHubResolver {
         let response = self.agent.get(url).call().map_err(|error| match error {
             ureq::Error::Status(status, response) => {
                 // `header` borrows the error-owned response; the message
-                // outlives it because `http_error_message` returns owned text.
+                // outlives it because `rate_limit_message` returns owned text.
                 let remaining = response.header("x-ratelimit-remaining");
-                http_error_message(status, remaining)
+                let reset = response.header("x-ratelimit-reset");
+                rate_limit_message(status, remaining, reset)
             }
             other => format!("request to {url} failed: {other}"),
         })?;
@@ -228,6 +269,59 @@ mod tests {
         let mut skill = tracked_skill(name, "aaa");
         skill.tracked = None;
         skill
+    }
+
+    #[test]
+    fn check_one_should_report_up_to_date_when_head_matches_lock() {
+        let skill = tracked_skill("skill-a", "aaa");
+        let resolver = FakeResolver {
+            result: Ok("aaa".to_owned()),
+        };
+
+        let status = check_one(&skill, &resolver);
+
+        assert_eq!(status, UpdateStatus::UpToDate);
+    }
+
+    #[test]
+    fn check_one_should_report_untracked_without_consulting_resolver() {
+        let skill = untracked_skill("skill-a");
+        // Any resolver use would surface this sentinel as a failure.
+        let resolver = FakeResolver {
+            result: Err("must not be called".to_owned()),
+        };
+
+        let status = check_one(&skill, &resolver);
+
+        assert_eq!(status, UpdateStatus::Untracked);
+    }
+
+    #[test]
+    fn format_reset_utc_should_report_midnight_for_epoch_zero() {
+        assert_eq!(format_reset_utc(0), "00:00");
+    }
+
+    #[test]
+    fn rate_limit_message_should_include_reset_time_when_headers_present() {
+        let expected = format_reset_utc(1_700_000_000);
+
+        let message = rate_limit_message(403, Some("0"), Some("1700000000"));
+
+        assert!(
+            message.to_lowercase().contains("rate limit"),
+            "message should name the rate limit: {message}"
+        );
+        assert!(
+            message.contains(&expected),
+            "message should contain reset time {expected}: {message}"
+        );
+    }
+
+    #[test]
+    fn rate_limit_message_should_keep_plain_text_when_headers_absent() {
+        let message = rate_limit_message(403, None, None);
+
+        assert_eq!(message, "GitHub API rate limit reached, retry later");
     }
 
     #[test]

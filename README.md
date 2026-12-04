@@ -16,13 +16,22 @@ When nothing is found, the detail pane says so and lists the scanned roots.
 Only UI state (search text, selected skill) is persisted; scan results, lock
 joins and update statuses are rebuilt on every startup.
 
-T3a (S2, check only) done: on startup the app joins the
+T3a-2 (S2, check only, per-skill on demand) done: on startup the app joins the
 `~/.agents/.skill-lock.json` lock (v3) to installed skills by name — a name
 present in several roots is tracked only for the `.agents/skills` copy, every
-other copy shows `[--]` ("No tracked source") — and the "Check updates"
-button compares each tracked skill's lock commit with its GitHub repo's
-default-branch head on a background thread, marking the sidebar
-`[ok]`/`[upd]`/`[err]`/`[chk]` and detailing the source in the detail pane.
+other copy shows `[--]` ("No tracked source"). There is no batch check:
+GitHub's unauthenticated REST limit (60 requests/hour per IP, 2 per skill)
+forbids checking every skill at once. The detail pane of a lock-tracked skill
+(`source_type == "github"`) has a "Check for update" button that checks only
+that skill on a background thread (one in-flight check per path; the button
+reads "Checking..." and is disabled while it runs), marking the sidebar
+`[ok]`/`[upd]`/`[err]`/`[chk]`. The last result is cached per skill path
+with its age ("just now" / "checked <n> min ago") and is never re-checked
+automatically on rescan, startup or selection — a new click re-checks
+explicitly. Rescan drops the channel, the in-flight set and the cache, so a
+stale worker can never overwrite fresh state. Rate-limit answers (HTTP 403/429)
+report the `x-ratelimit-reset` time when the server sends it ("resets at
+HH:MM UTC"), otherwise the plain retry message.
 Downloading/applying an update (T3b) and search/install (S3) are not
 implemented yet.
 
@@ -64,7 +73,8 @@ src/skills.rs installed-skill scanner: frontmatter parser, scan, duplicates (std
 src/lockfile.rs installed-skill provenance: `~/.agents/.skill-lock.json` (v3) model,
   join to installed skills by name (duplicates resolve to `.agents/skills`), tested
 src/updates.rs  update check (check only): lock commit vs GitHub default-branch head
-  (`ureq`), background thread, per-skill status, tested; no downloads
+  (`ureq`), per-skill `check_one` on a background thread, per-path result cache
+  with age, rate-limit reset reporting, tested; no downloads
 ```
 
 ## Cross-platform builds

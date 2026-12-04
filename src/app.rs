@@ -5,8 +5,9 @@
 //! (search text, selection) in persisted storage and rescans on startup.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
+use std::time::Instant;
 
 use eframe::egui;
 
@@ -28,17 +29,26 @@ pub struct SkillManagerApp {
     /// Skill names found more than once; derived from `roots` on rescan.
     #[serde(skip)]
     duplicates: HashSet<String>,
-    /// Latest update state per skill name; never persisted.
-    /// Update status per skill directory. Keyed by path, not name: a duplicated
-    /// name in two roots must keep one result per copy.
+    /// Latest update state per skill directory; never persisted.
+    /// Keyed by path, not name: a duplicated name in two roots keeps one
+    /// result per copy.
     #[serde(skip)]
     statuses: HashMap<PathBuf, UpdateStatus>,
-    /// Whether a background update check is running.
+    /// When each path's status was last obtained; never persisted. Absent
+    /// means the skill was never checked in this session, so no re-check
+    /// ever runs on its own (rescan, startup and selection stay silent).
     #[serde(skip)]
-    checking: bool,
-    /// Receives background check results; polled every frame.
+    checked_at: HashMap<PathBuf, Instant>,
+    /// Paths with a worker thread currently running; one in-flight check
+    /// per skill so repeated clicks never spawn a duplicate thread.
     #[serde(skip)]
-    update_rx: Option<mpsc::Receiver<Vec<(PathBuf, UpdateStatus)>>>,
+    in_flight: HashSet<PathBuf>,
+    /// Receives single-skill check results; polled every frame.
+    #[serde(skip)]
+    update_rx: Option<mpsc::Receiver<(PathBuf, UpdateStatus)>>,
+    /// Shared sender cloned by each per-skill worker thread.
+    #[serde(skip)]
+    update_tx: Option<mpsc::Sender<(PathBuf, UpdateStatus)>>,
 }
 
 impl Default for SkillManagerApp {
@@ -49,8 +59,10 @@ impl Default for SkillManagerApp {
             roots: Vec::new(),
             duplicates: HashSet::new(),
             statuses: HashMap::new(),
-            checking: false,
+            checked_at: HashMap::new(),
+            in_flight: HashSet::new(),
             update_rx: None,
+            update_tx: None,
         };
         // A synchronous scan stays simple and fast enough for ~50 skills.
         app.rescan();
@@ -104,6 +116,13 @@ impl SkillManagerApp {
         });
         lockfile::attach_lock(&mut self.roots, lock.as_ref());
         self.duplicates = skills::duplicate_names(&self.roots);
+        // A stale worker result must never overwrite fresh state: drop the
+        // channel so late arrivals are lost, release every in-flight path
+        // and clear the per-skill cache (review advisory R4-002).
+        self.update_rx = None;
+        self.update_tx = None;
+        self.in_flight.clear();
+        self.checked_at.clear();
         // Previous results may name skills that no longer exist; tracked
         // skills restart from the explicit not-checked state.
         self.statuses.clear();
@@ -125,63 +144,75 @@ impl SkillManagerApp {
         }
     }
 
-    /// Starts a background update check for all tracked skills.
+    /// Starts a background update check for one skill.
     ///
-    /// Runs `check_all` sequentially on a worker thread so the UI stays
-    /// responsive, then asks egui for a repaint when results arrive over
-    /// the channel. Does nothing while a check is already running or when
-    /// nothing is tracked.
-    fn start_update_check(&mut self, ctx: &egui::Context) {
-        if self.checking {
+    /// Runs `check_one` on a worker thread so the UI stays responsive, then
+    /// asks egui for a repaint when the result arrives over the channel.
+    /// Does nothing when a check for that path is already running or the
+    /// skill has no lock entry to compare against, so other skills stay
+    /// untouched.
+    fn start_single_check(&mut self, skill: &InstalledSkill, ctx: &egui::Context) {
+        // `insert` returns false when the path is already present: one
+        // in-flight check per skill, no duplicate threads.
+        if skill.tracked.is_none() || !self.in_flight.insert(skill.path.clone()) {
             return;
         }
-        // The worker owns a snapshot; statuses stay keyed by skill path.
-        let skills: Vec<InstalledSkill> = self
-            .roots
-            .iter()
-            .flat_map(|root| root.skills.iter().cloned())
-            .collect();
-        if skills.iter().all(|skill| skill.tracked.is_none()) {
+        // Lazily create the shared channel; each worker clones the sender.
+        if self.update_tx.is_none() {
+            let (tx, rx) = mpsc::channel();
+            self.update_tx = Some(tx);
+            self.update_rx = Some(rx);
+        }
+        let Some(tx) = self.update_tx.clone() else {
+            // Unreachable after the creation above; release the path if hit.
+            self.in_flight.remove(&skill.path);
             return;
-        }
-        self.checking = true;
-        for skill in &skills {
-            if skill.tracked.is_some() {
-                self.statuses
-                    .insert(skill.path.clone(), UpdateStatus::Checking);
-            }
-        }
-        let (tx, rx) = mpsc::channel();
-        self.update_rx = Some(rx);
+        };
+        self.statuses
+            .insert(skill.path.clone(), UpdateStatus::Checking);
+        let skill = skill.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let resolver = updates::GitHubResolver::new();
-            let results = updates::check_all(&skills, &resolver);
-            let _ = tx.send(results);
+            let status = updates::check_one(&skill, &resolver);
+            let _ = tx.send((skill.path.clone(), status));
             ctx.request_repaint();
         });
     }
 
-    /// Moves finished background results into `statuses` (polled each frame).
+    /// Moves finished single-skill results into `statuses` (polled each frame).
+    ///
+    /// Results for paths no longer in the scan are ignored, so a late
+    /// worker can never overwrite fresh state.
     fn poll_update_results(&mut self) {
         let Some(rx) = self.update_rx.as_ref() else {
             return;
         };
-        match rx.try_recv() {
-            Ok(results) => {
-                for (path, status) in results {
-                    self.statuses.insert(path, status);
-                }
-                self.checking = false;
-                self.update_rx = None;
+        // Drain every ready result; each worker sends exactly one message.
+        while let Ok((path, status)) = rx.try_recv() {
+            self.in_flight.remove(&path);
+            let known = self
+                .roots
+                .iter()
+                .flat_map(|root| &root.skills)
+                .any(|skill| skill.path == path);
+            if !known {
+                continue;
             }
-            // The worker is still checking; keep waiting for its message.
-            Err(mpsc::TryRecvError::Empty) => {}
-            // The worker died without sending: release the button again.
-            Err(mpsc::TryRecvError::Disconnected) => {
-                self.checking = false;
-                self.update_rx = None;
-            }
+            self.statuses.insert(path.clone(), status);
+            self.checked_at.insert(path, Instant::now());
+        }
+    }
+
+    /// Human age of a path's cached result: "just now" under a minute,
+    /// otherwise "checked <n> min ago". `None` means never checked.
+    fn checked_age(&self, path: &Path) -> Option<String> {
+        let when = self.checked_at.get(path)?;
+        let secs = when.elapsed().as_secs();
+        if secs < 60 {
+            Some("just now".to_owned())
+        } else {
+            Some(format!("checked {} min ago", secs / 60))
         }
     }
 
@@ -253,15 +284,6 @@ impl SkillManagerApp {
 
             if ui.button("Rescan").clicked() {
                 self.rescan();
-            }
-
-            // Disabled while a check runs; results arrive via `poll_update_results`.
-            if ui
-                .add_enabled(!self.checking, egui::Button::new("Check updates"))
-                .clicked()
-            {
-                let ctx = ui.ctx().clone();
-                self.start_update_check(&ctx);
             }
 
             egui::widgets::global_theme_preference_buttons(ui);
@@ -337,7 +359,7 @@ impl SkillManagerApp {
         });
     }
 
-    fn detail_pane(&self, ui: &mut egui::Ui) {
+    fn detail_pane(&mut self, ui: &mut egui::Ui) {
         if self.total_skills() == 0 {
             ui.heading("No skills found");
             ui.add_space(6.0);
@@ -351,13 +373,26 @@ impl SkillManagerApp {
             return;
         }
 
-        let matches = self.selected_matches();
-        let Some(skill) = matches.first() else {
+        // Clone the selection so the per-skill check below can borrow
+        // `self` mutably while rendering from the owned copy.
+        let Some(skill) = self
+            .selected_matches()
+            .first()
+            .map(|selected| (*selected).clone())
+        else {
             ui.centered_and_justified(|ui| {
                 ui.label(egui::RichText::new("Select a skill from the sidebar").weak());
             });
             return;
         };
+        let other_copies: Vec<PathBuf> = self
+            .roots
+            .iter()
+            .flat_map(|root| &root.skills)
+            .filter(|other| other.name == skill.name && other.path != skill.path)
+            .map(|other| other.path.clone())
+            .collect();
+        let is_duplicate = self.duplicates.contains(&skill.name);
 
         ui.heading(&skill.name);
         if !skill.valid {
@@ -371,15 +406,15 @@ impl SkillManagerApp {
                 .strong(),
             );
         }
-        if self.duplicates.contains(&skill.name) {
+        if is_duplicate {
             ui.add_space(4.0);
             ui.label(
                 egui::RichText::new("Duplicate name: this skill exists in more than one place.")
                     .color(egui::Color32::YELLOW)
                     .strong(),
             );
-            for other in matches.iter().skip(1) {
-                ui.label(format!("- also at {}", other.path.display()));
+            for other in &other_copies {
+                ui.label(format!("- also at {}", other.display()));
             }
         }
         ui.add_space(6.0);
@@ -443,9 +478,39 @@ impl SkillManagerApp {
                         ui.label(&entry.installed_at);
                         ui.end_row();
                         ui.label("Status:");
-                        ui.label(self.status_line(skill));
+                        // The cached result keeps its age so the user sees
+                        // how fresh it is; a new click re-checks explicitly.
+                        let mut status = self.status_line(&skill);
+                        if let Some(age) = self.checked_age(&skill.path) {
+                            status.push_str(&format!(" ({age})"));
+                        }
+                        ui.label(status);
                         ui.end_row();
                     });
+                // Per-skill, on-demand check: one skill costs 2 GitHub
+                // calls, so a batch over every skill would burn the
+                // unauthenticated rate limit (L12). Only github sources
+                // can be checked here.
+                if entry.source_type == "github" {
+                    ui.add_space(4.0);
+                    let checking = self.in_flight.contains(&skill.path);
+                    // ASCII dots match the "checking..." status line and
+                    // avoid glyphs the UI font may lack.
+                    let label = if checking {
+                        "Checking..."
+                    } else {
+                        "Check for update"
+                    };
+                    // Disabled while this skill's check runs; other skills
+                    // stay clickable.
+                    if ui
+                        .add_enabled(!checking, egui::Button::new(label))
+                        .clicked()
+                    {
+                        let ctx = ui.ctx().clone();
+                        self.start_single_check(&skill, &ctx);
+                    }
+                }
             }
         }
     }
