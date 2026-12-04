@@ -1202,13 +1202,10 @@ impl SkillManagerApp {
             self.start_candidate_preview(&hit, &branch, &head_commit, &dir_prefix, &ctx);
         }
         if let Some(preview) = install_click {
-            let dest = crate::skills::home_dir().map(|home| {
-                home.join(".agents")
-                    .join("skills")
-                    .join(install::install_dir_name(
-                        &preview.dir_prefix,
-                        &preview.hit.skill_id,
-                    ))
+            let dest = crate::skills::home_dir().and_then(|home| {
+                install::install_dir_name(&preview.dir_prefix, &preview.hit.skill_id)
+                    .ok()
+                    .map(|dir_name| home.join(".agents").join("skills").join(dir_name))
             });
             match dest {
                 Some(dest) => {

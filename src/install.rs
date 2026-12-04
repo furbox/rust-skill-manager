@@ -74,7 +74,7 @@ fn install_skill_with_download(
     lock_path: &Path,
     download: impl FnOnce(&LockEntry, &str, &Path) -> Result<(), String>,
 ) -> Result<InstallOutcome, String> {
-    let dir_name = install_dir_name(dir_prefix, &hit.skill_id);
+    let dir_name = install_dir_name(dir_prefix, &hit.skill_id)?;
     let dest = dest_root.join(&dir_name);
     if dest.exists() {
         return Err(format!(
@@ -161,12 +161,32 @@ fn install_skill_with_download(
 /// `skill_id` when the skill lives at the repo root (empty prefix).
 ///
 /// Shared with the UI so the confirmation modal shows the real destination.
-pub(crate) fn install_dir_name(dir_prefix: &str, skill_id: &str) -> String {
+///
+/// Both inputs come from remote data (skills.sh search + GitHub tree), so
+/// every segment must be a plain directory name: anything else (empty,
+/// `.`, `..`, or characters outside `[A-Za-z0-9._-]`) is refused instead of
+/// letting the destination escape `dest_root`.
+pub(crate) fn install_dir_name(dir_prefix: &str, skill_id: &str) -> Result<String, String> {
+    for segment in
+        std::iter::once(skill_id).chain(dir_prefix.split('/').filter(|part| !part.is_empty()))
+    {
+        let plain = !segment.is_empty()
+            && segment
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+            && segment != "."
+            && segment != "..";
+        if !plain {
+            return Err(format!(
+                "refusing to install: unsafe skill path segment `{segment}`"
+            ));
+        }
+    }
     let trimmed = dir_prefix.trim_end_matches('/');
     if trimmed.is_empty() {
-        return skill_id.to_owned();
+        return Ok(skill_id.to_owned());
     }
-    trimmed.rsplit('/').next().unwrap_or(skill_id).to_owned()
+    Ok(trimmed.rsplit('/').next().unwrap_or(skill_id).to_owned())
 }
 
 /// Lock key for the installed skill: its frontmatter name, or the folder
@@ -400,5 +420,35 @@ mod tests {
             "the reason must tell the user what is missing"
         );
         cleanup(&dir);
+    }
+
+    #[test]
+    fn install_dir_name_should_use_the_last_prefix_segment_or_the_skill_id() {
+        assert_eq!(
+            install_dir_name("skills/new-skill/", "new-skill").unwrap(),
+            "new-skill"
+        );
+        assert_eq!(
+            install_dir_name("skills/cat/new-skill/", "new-skill").unwrap(),
+            "new-skill"
+        );
+        assert_eq!(install_dir_name("", "root-skill").unwrap(), "root-skill");
+    }
+
+    #[test]
+    fn install_dir_name_should_refuse_path_escape_segments() {
+        for (prefix, skill_id) in [
+            ("skills/../../evil/", "evil"),
+            ("skills/evil/", "../evil"),
+            ("", ".."),
+            ("skills/ok/", "has space"),
+            ("skills/ok/", "has/slash"),
+        ] {
+            let error = install_dir_name(prefix, skill_id).unwrap_err();
+            assert!(
+                error.contains("unsafe skill path segment"),
+                "unexpected error for `{prefix}` + `{skill_id}`: {error}"
+            );
+        }
     }
 }
