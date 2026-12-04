@@ -5,6 +5,7 @@
 //! (search text, selection) in persisted storage and rescans on startup.
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::mpsc;
 
 use eframe::egui;
@@ -28,14 +29,16 @@ pub struct SkillManagerApp {
     #[serde(skip)]
     duplicates: HashSet<String>,
     /// Latest update state per skill name; never persisted.
+    /// Update status per skill directory. Keyed by path, not name: a duplicated
+    /// name in two roots must keep one result per copy.
     #[serde(skip)]
-    statuses: HashMap<String, UpdateStatus>,
+    statuses: HashMap<PathBuf, UpdateStatus>,
     /// Whether a background update check is running.
     #[serde(skip)]
     checking: bool,
     /// Receives background check results; polled every frame.
     #[serde(skip)]
-    update_rx: Option<mpsc::Receiver<Vec<(String, UpdateStatus)>>>,
+    update_rx: Option<mpsc::Receiver<Vec<(PathBuf, UpdateStatus)>>>,
 }
 
 impl Default for SkillManagerApp {
@@ -107,7 +110,7 @@ impl SkillManagerApp {
         for skill in self.roots.iter().flat_map(|root| root.skills.iter()) {
             if skill.tracked.is_some() {
                 self.statuses
-                    .insert(skill.name.clone(), UpdateStatus::NotChecked);
+                    .insert(skill.path.clone(), UpdateStatus::NotChecked);
             }
         }
         let selected_gone = self.selected.as_deref().is_some_and(|name| {
@@ -132,7 +135,7 @@ impl SkillManagerApp {
         if self.checking {
             return;
         }
-        // The worker owns a snapshot; statuses stay keyed by skill name.
+        // The worker owns a snapshot; statuses stay keyed by skill path.
         let skills: Vec<InstalledSkill> = self
             .roots
             .iter()
@@ -145,7 +148,7 @@ impl SkillManagerApp {
         for skill in &skills {
             if skill.tracked.is_some() {
                 self.statuses
-                    .insert(skill.name.clone(), UpdateStatus::Checking);
+                    .insert(skill.path.clone(), UpdateStatus::Checking);
             }
         }
         let (tx, rx) = mpsc::channel();
@@ -166,8 +169,8 @@ impl SkillManagerApp {
         };
         match rx.try_recv() {
             Ok(results) => {
-                for (name, status) in results {
-                    self.statuses.insert(name, status);
+                for (path, status) in results {
+                    self.statuses.insert(path, status);
                 }
                 self.checking = false;
                 self.update_rx = None;
@@ -189,7 +192,7 @@ impl SkillManagerApp {
         if skill.tracked.is_none() {
             return Some("[--]");
         }
-        match self.statuses.get(&skill.name) {
+        match self.statuses.get(&skill.path) {
             Some(UpdateStatus::UpToDate) => Some("[ok]"),
             Some(UpdateStatus::UpdateAvailable { .. }) => Some("[upd]"),
             Some(UpdateStatus::Failed(_)) => Some("[err]"),
@@ -202,7 +205,7 @@ impl SkillManagerApp {
 
     /// One-line description of the skill's update state for the detail pane.
     fn status_line(&self, skill: &InstalledSkill) -> String {
-        match self.statuses.get(&skill.name) {
+        match self.statuses.get(&skill.path) {
             Some(UpdateStatus::UpToDate) => "up to date".to_owned(),
             Some(UpdateStatus::UpdateAvailable { latest_commit }) => {
                 format!("update available (latest {})", short_sha(latest_commit))

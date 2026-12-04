@@ -5,6 +5,7 @@
 //! the app layer). No downloads, no writes to disk. Skills without a lock
 //! entry have no known source and are reported as [`UpdateStatus::Untracked`].
 
+use std::path::PathBuf;
 use std::time::Duration;
 
 use crate::skills::InstalledSkill;
@@ -74,10 +75,14 @@ pub fn http_error_message(status: u16, rate_remaining: Option<&str>) -> String {
 /// source kinds cannot be resolved here and report [`UpdateStatus::Failed`].
 /// Skills without a lock entry report [`UpdateStatus::Untracked`] without
 /// touching the resolver, so this runs without network in tests.
+///
+/// Results are keyed by the skill directory, not by name: a name duplicated
+/// across roots keeps one result per copy, so the tracked copy's result is
+/// never overwritten by the untracked one.
 pub fn check_all(
     skills: &[InstalledSkill],
     resolver: &dyn HeadResolver,
-) -> Vec<(String /* skill name */, UpdateStatus)> {
+) -> Vec<(PathBuf /* skill directory */, UpdateStatus)> {
     skills
         .iter()
         .map(|skill| {
@@ -92,7 +97,7 @@ pub fn check_all(
                     Err(reason) => UpdateStatus::Failed(reason),
                 },
             };
-            (skill.name.clone(), status)
+            (skill.path.clone(), status)
         })
         .collect()
 }
@@ -267,7 +272,7 @@ mod tests {
 
         let statuses = check_all(&skills, &resolver);
 
-        assert_eq!(statuses, [("skill-a".to_owned(), UpdateStatus::UpToDate)]);
+        assert_eq!(statuses, [(skills[0].path.clone(), UpdateStatus::UpToDate)]);
     }
 
     #[test]
@@ -282,7 +287,7 @@ mod tests {
         assert_eq!(
             statuses,
             [(
-                "skill-a".to_owned(),
+                skills[0].path.clone(),
                 UpdateStatus::UpdateAvailable {
                     latest_commit: "bbb".to_owned()
                 }
@@ -302,7 +307,7 @@ mod tests {
         assert_eq!(
             statuses,
             [(
-                "skill-a".to_owned(),
+                skills[0].path.clone(),
                 UpdateStatus::Failed("boom".to_owned())
             )]
         );
@@ -318,7 +323,25 @@ mod tests {
 
         let statuses = check_all(&skills, &resolver);
 
-        assert_eq!(statuses, [("skill-a".to_owned(), UpdateStatus::Untracked)]);
+        assert_eq!(
+            statuses,
+            [(skills[0].path.clone(), UpdateStatus::Untracked)]
+        );
+    }
+
+    #[test]
+    fn check_all_should_keep_one_result_per_copy_of_a_duplicated_name() {
+        let mut untracked = untracked_skill("skill-a");
+        untracked.path = PathBuf::from("/test-home/.pi/agent/skills/skill-a");
+        let skills = [tracked_skill("skill-a", "aaa"), untracked];
+        let resolver = FakeResolver {
+            result: Ok("aaa".to_owned()),
+        };
+        let statuses: std::collections::HashMap<PathBuf, UpdateStatus> =
+            check_all(&skills, &resolver).into_iter().collect();
+
+        assert_eq!(statuses[&skills[0].path], UpdateStatus::UpToDate);
+        assert_eq!(statuses[&skills[1].path], UpdateStatus::Untracked);
     }
 
     #[test]
@@ -336,8 +359,8 @@ mod tests {
         let statuses = check_all(&skills, &resolver);
 
         assert!(
-            matches!(&statuses[..], [(name, UpdateStatus::Failed(reason))]
-                if name == "skill-a" && reason.contains("unsupported source type")),
+            matches!(&statuses[..], [(path, UpdateStatus::Failed(reason))]
+                if *path == skills[0].path && reason.contains("unsupported source type")),
             "non-github source should fail without resolver use: {statuses:?}"
         );
     }
