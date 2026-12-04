@@ -1,0 +1,5 @@
+# Rust build output
+/target/
+
+# PowerShell module analysis cache, created when a shell runs with this directory as cwd
+/Microsoft/
