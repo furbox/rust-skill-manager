@@ -19,6 +19,13 @@ pub enum UpdateStatus {
     Checking,
     /// The installed commit matches the upstream head.
     UpToDate,
+    /// An update download/apply is running for this skill.
+    Applying,
+    /// An update was downloaded and applied; carries the new commit.
+    Applied {
+        /// Commit the skill was advanced to.
+        commit: String,
+    },
     /// The upstream head moved past the installed commit.
     UpdateAvailable {
         /// Full upstream head SHA the skill could advance to.

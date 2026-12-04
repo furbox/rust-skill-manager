@@ -3,8 +3,9 @@
 //! Global installs made through the CLI record their origin in
 //! `~/.agents/.skill-lock.json` (observed format version 3): for each skill
 //! name the source repository (`owner/repo`), the installed commit and
-//! timestamps. This module only reads that file; skills installed by other
-//! tools have no entry and stay untracked (see [`attach_lock`]).
+//! timestamps. Reads join lock entries to installed skills; writes
+//! (T3b update flow) rewrite one entry atomically, preserving every other
+//! key so the CLI and this app share one source of truth.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -36,15 +37,17 @@ pub struct LockEntry {
     #[serde(rename = "sourceType")]
     pub source_type: String,
     /// Clone URL of the source repository.
-    // Reserved for T3b (download); parsed now so the model matches the lock.
+    //
+    // WHY: kept so the parsed model matches the lock file key-for-key;
+    // the download URL is built from `source`, so this field is not read.
     #[expect(dead_code)]
     #[serde(rename = "sourceUrl")]
     pub source_url: String,
     /// Full commit SHA the skill was installed at.
     pub commit: String,
     /// Path of `SKILL.md` inside the source repository.
-    // Reserved for T3b (download); parsed now so the model matches the lock.
-    #[expect(dead_code)]
+    ///
+    /// Read by [`crate::apply`] to locate the skill folder in the tarball.
     #[serde(rename = "skillPath")]
     pub skill_path: String,
     /// Hash of the installed skill folder recorded by the CLI.
@@ -137,6 +140,136 @@ fn is_agents_skills_root(path: &Path) -> bool {
         (Some(last), Some(prev)) => last.as_os_str() == "skills" && prev.as_os_str() == ".agents",
         _ => false,
     }
+}
+
+/// Formats `time` as ISO-8601 UTC with millis (`YYYY-MM-DDTHH:MM:SS.sssZ`).
+///
+/// Extends the civil-from-days algorithm already used by
+/// [`crate::skills::format_system_time`] with day-clock arithmetic, std-only.
+pub fn now_iso8601_utc_millis() -> String {
+    format_iso8601_millis(std::time::SystemTime::now())
+}
+
+/// Formats one timestamp the same way [`now_iso8601_utc_millis`] does.
+fn format_iso8601_millis(time: std::time::SystemTime) -> String {
+    let duration = time
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let secs = duration.as_secs();
+    let millis = duration.subsec_millis();
+    let (year, month, day) = civil_from_days((secs / 86_400) as i64);
+    let (hour, minute, second) = ((secs % 86_400) / 3600, (secs % 3600) / 60, secs % 60);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
+}
+
+/// Converts days since 1970-01-01 to a calendar date (Hinnant's algorithm).
+//
+// WHY: duplicated from `skills.rs` (which is not allowed to change here)
+// so lock writes stay std-only without a date dependency.
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let shifted = days + 719_468;
+    let era = shifted.div_euclid(146_097);
+    let day_of_era = shifted.rem_euclid(146_097);
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_prime = (5 * day_of_year + 2) / 153;
+    let day = (day_of_year - (153 * month_prime + 2) / 5 + 1) as u32;
+    let month = if month_prime < 10 {
+        month_prime + 3
+    } else {
+        month_prime - 9
+    } as u32;
+    (if month <= 2 { year + 1 } else { year }, month, day)
+}
+
+/// Milliseconds since the Unix epoch, for unique temp-file names.
+fn unix_millis() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis())
+        .unwrap_or(0)
+}
+
+/// Rewrites one lock entry's commit, folder hash and update time.
+///
+/// Reads the whole file as `serde_json::Value` so unknown keys and other
+/// entries survive untouched, then writes atomically: pretty JSON (2-space
+/// indent, trailing newline) to `<lock_path>.tmp-<millis>`, `fs::rename`
+/// over the original, after copying the original once to `<lock_path>.bak`.
+pub fn update_entry(
+    lock_path: &Path,
+    name: &str,
+    commit: &str,
+    folder_hash: &str,
+    now_iso: &str,
+) -> Result<(), String> {
+    let raw = std::fs::read_to_string(lock_path)
+        .map_err(|error| format!("cannot read lock at {}: {error}", lock_path.display()))?;
+    let mut value: serde_json::Value = serde_json::from_str(&raw)
+        .map_err(|error| format!("cannot parse lock at {}: {error}", lock_path.display()))?;
+    let skills = value
+        .get_mut("skills")
+        .and_then(|skills| skills.as_object_mut());
+    let Some(skills) = skills else {
+        return Err(format!(
+            "lock at {} has no `skills` map",
+            lock_path.display()
+        ));
+    };
+    let entry = skills.get_mut(name).and_then(|entry| entry.as_object_mut());
+    let Some(entry) = entry else {
+        return Err(format!(
+            "lock at {} has no entry for `{name}`",
+            lock_path.display()
+        ));
+    };
+    entry.insert(
+        "commit".to_owned(),
+        serde_json::Value::String(commit.to_owned()),
+    );
+    entry.insert(
+        "skillFolderHash".to_owned(),
+        serde_json::Value::String(folder_hash.to_owned()),
+    );
+    entry.insert(
+        "updatedAt".to_owned(),
+        serde_json::Value::String(now_iso.to_owned()),
+    );
+    // Two-space pretty JSON plus a trailing newline, like the CLI writes.
+    let mut rendered = serde_json::to_string_pretty(&value)
+        .map_err(|error| format!("cannot render lock at {}: {error}", lock_path.display()))?;
+    rendered.push('\n');
+    // Sibling temp name that keeps the original file name intact.
+    let tmp = {
+        let mut name = lock_path.as_os_str().to_owned();
+        name.push(format!(".tmp-{}", unix_millis()));
+        PathBuf::from(name)
+    };
+    std::fs::write(&tmp, rendered)
+        .map_err(|error| format!("cannot write temp lock at {}: {error}", tmp.display()))?;
+    let bak = {
+        let mut name = lock_path.as_os_str().to_owned();
+        name.push(".bak");
+        PathBuf::from(name)
+    };
+    std::fs::copy(lock_path, &bak).map_err(|error| {
+        let _ = std::fs::remove_file(&tmp);
+        format!(
+            "cannot back up lock at {} to {}: {error}",
+            lock_path.display(),
+            bak.display()
+        )
+    })?;
+    std::fs::rename(&tmp, lock_path).map_err(|error| {
+        format!(
+            "cannot replace lock at {} from {}: {error}",
+            lock_path.display(),
+            tmp.display()
+        )
+    })?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -321,5 +454,76 @@ mod tests {
         attach_lock(&mut roots, Some(&lock));
 
         assert!(roots[0].skills[1].tracked.is_none());
+    }
+
+    #[test]
+    fn update_entry_should_change_only_three_fields_and_keep_unknown_keys() {
+        let dir = temp_dir("update");
+        let path = dir.join(".skill-lock.json");
+        std::fs::write(&path, V3_FIXTURE).unwrap();
+
+        update_entry(
+            &path,
+            "skill-a",
+            "ffffffffffffffffffffffffffffffffffffffff",
+            "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+            "2026-12-04T03:55:18.218Z",
+        )
+        .unwrap();
+
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(
+            value["skills"]["skill-a"]["commit"].as_str(),
+            Some("ffffffffffffffffffffffffffffffffffffffff")
+        );
+        assert_eq!(
+            value["skills"]["skill-a"]["skillFolderHash"].as_str(),
+            Some("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee")
+        );
+        assert_eq!(
+            value["skills"]["skill-a"]["updatedAt"].as_str(),
+            Some("2026-12-04T03:55:18.218Z")
+        );
+        // Untouched entry and unknown keys survive.
+        assert_eq!(
+            value["skills"]["skill-b"]["commit"].as_str(),
+            Some("cccccccccccccccccccccccccccccccccccccccc")
+        );
+        assert_eq!(value["lastSelectedAgents"][0].as_str(), Some("pi"));
+        assert_eq!(value["someFutureTopLevelKey"].as_bool(), Some(true));
+        assert!(raw.ends_with('\n'));
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn update_entry_should_fail_when_entry_or_skills_map_is_missing() {
+        let dir = temp_dir("update-missing");
+        let path = dir.join(".skill-lock.json");
+        std::fs::write(&path, V3_FIXTURE).unwrap();
+
+        let err = update_entry(
+            &path,
+            "no-such-skill",
+            "ffffffffffffffffffffffffffffffffffffffff",
+            "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+            "2026-12-04T03:55:18.218Z",
+        )
+        .unwrap_err();
+
+        assert!(
+            err.contains("no-such-skill"),
+            "error should name entry: {err}"
+        );
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn format_iso8601_millis_should_format_fixed_timestamp_with_millis() {
+        use std::time::{Duration, UNIX_EPOCH};
+        // 2026-12-04T03:55:18.218Z as Unix time (checked with `date -u`).
+        let time = UNIX_EPOCH + Duration::new(1_796_356_518, 218_000_000);
+
+        assert_eq!(format_iso8601_millis(time), "2026-12-04T03:55:18.218Z");
     }
 }

@@ -11,6 +11,7 @@ use std::time::Instant;
 
 use eframe::egui;
 
+use crate::apply;
 use crate::lockfile;
 use crate::skills::{self, InstalledSkill, SkillRoot};
 use crate::updates::{self, UpdateStatus};
@@ -43,6 +44,15 @@ pub struct SkillManagerApp {
     /// per skill so repeated clicks never spawn a duplicate thread.
     #[serde(skip)]
     in_flight: HashSet<PathBuf>,
+    /// Paths with an update-apply worker currently running; one apply in
+    /// flight per skill so double clicks never spawn a duplicate thread.
+    /// Checked separately from `in_flight` so a check and an apply could
+    /// never share (or steal) each other's guard.
+    #[serde(skip)]
+    apply_in_flight: HashSet<PathBuf>,
+    /// Skill path awaiting apply confirmation in the modal dialog, if any.
+    #[serde(skip)]
+    confirm_update: Option<PathBuf>,
     /// Receives single-skill check results; polled every frame.
     #[serde(skip)]
     update_rx: Option<mpsc::Receiver<(PathBuf, UpdateStatus)>>,
@@ -61,6 +71,8 @@ impl Default for SkillManagerApp {
             statuses: HashMap::new(),
             checked_at: HashMap::new(),
             in_flight: HashSet::new(),
+            apply_in_flight: HashSet::new(),
+            confirm_update: None,
             update_rx: None,
             update_tx: None,
         };
@@ -122,6 +134,7 @@ impl SkillManagerApp {
         self.update_rx = None;
         self.update_tx = None;
         self.in_flight.clear();
+        self.apply_in_flight.clear();
         self.checked_at.clear();
         // Previous results may name skills that no longer exist; tracked
         // skills restart from the explicit not-checked state.
@@ -180,17 +193,64 @@ impl SkillManagerApp {
         });
     }
 
+    /// Starts a background update download + apply for one skill.
+    ///
+    /// Runs `apply_update` → `update_entry` → `commit_backup_removal` on a
+    /// worker thread so the UI never blocks, reporting `Applying` first and
+    /// then `Applied` or `Failed` over the shared channel with a repaint.
+    /// Does nothing when an apply for that path is already running, so a
+    /// double click never spawns a duplicate thread.
+    fn start_apply(&mut self, skill: &InstalledSkill, latest: &str, ctx: &egui::Context) {
+        // `insert` returns false when the path is already present: one
+        // in-flight apply per skill, no duplicate threads.
+        if skill.tracked.is_none() || !self.apply_in_flight.insert(skill.path.clone()) {
+            return;
+        }
+        // Lazily create the shared channel; each worker clones the sender.
+        if self.update_tx.is_none() {
+            let (tx, rx) = mpsc::channel();
+            self.update_tx = Some(tx);
+            self.update_rx = Some(rx);
+        }
+        let Some(tx) = self.update_tx.clone() else {
+            // Unreachable after the creation above; release the path if hit.
+            self.apply_in_flight.remove(&skill.path);
+            return;
+        };
+        self.statuses
+            .insert(skill.path.clone(), UpdateStatus::Applying);
+        let skill = skill.clone();
+        let latest = latest.to_owned();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let status = apply_one(&skill, &latest);
+            let _ = tx.send((skill.path.clone(), status));
+            ctx.request_repaint();
+        });
+    }
+
     /// Moves finished single-skill results into `statuses` (polled each frame).
     ///
     /// Results for paths no longer in the scan are ignored, so a late
     /// worker can never overwrite fresh state.
     fn poll_update_results(&mut self) {
-        let Some(rx) = self.update_rx.as_ref() else {
-            return;
+        // Drain first so the borrow of the channel ends before the rescan
+        // below needs `&mut self` (an `Applied` result rescans).
+        let ready: Vec<(PathBuf, UpdateStatus)> = {
+            let Some(rx) = self.update_rx.as_ref() else {
+                return;
+            };
+            // Drain every ready result; each worker sends exactly one message.
+            let mut ready = Vec::new();
+            while let Ok(message) = rx.try_recv() {
+                ready.push(message);
+            }
+            ready
         };
-        // Drain every ready result; each worker sends exactly one message.
-        while let Ok((path, status)) = rx.try_recv() {
+        let mut applied_path: Option<PathBuf> = None;
+        for (path, status) in ready {
             self.in_flight.remove(&path);
+            self.apply_in_flight.remove(&path);
             let known = self
                 .roots
                 .iter()
@@ -199,8 +259,28 @@ impl SkillManagerApp {
             if !known {
                 continue;
             }
+            if matches!(status, UpdateStatus::Applied { .. }) {
+                applied_path = Some(path.clone());
+            }
             self.statuses.insert(path.clone(), status);
             self.checked_at.insert(path, Instant::now());
+        }
+        // After a successful apply the lock holds the new commit and the
+        // folder on disk is the new one: rescan so the detail shows the
+        // new commit, then mark the path up to date (new lock commit ==
+        // the applied head, so no re-check is needed).
+        if let Some(path) = applied_path {
+            self.confirm_update = None;
+            self.rescan();
+            if self
+                .roots
+                .iter()
+                .flat_map(|root| &root.skills)
+                .any(|skill| skill.path == path)
+            {
+                self.statuses.insert(path.clone(), UpdateStatus::UpToDate);
+                self.checked_at.insert(path, Instant::now());
+            }
         }
     }
 
@@ -226,6 +306,8 @@ impl SkillManagerApp {
         match self.statuses.get(&skill.path) {
             Some(UpdateStatus::UpToDate) => Some("[ok]"),
             Some(UpdateStatus::UpdateAvailable { .. }) => Some("[upd]"),
+            Some(UpdateStatus::Applying) => Some("[chk]"),
+            Some(UpdateStatus::Applied { .. }) => Some("[ok]"),
             Some(UpdateStatus::Failed(_)) => Some("[err]"),
             Some(UpdateStatus::Checking) => Some("[chk]"),
             // Untracked is covered by the early return above; kept for exhaustiveness.
@@ -241,8 +323,12 @@ impl SkillManagerApp {
             Some(UpdateStatus::UpdateAvailable { latest_commit }) => {
                 format!("update available (latest {})", short_sha(latest_commit))
             }
-            Some(UpdateStatus::Failed(reason)) => format!("check failed: {reason}"),
+            Some(UpdateStatus::Failed(reason)) => format!("failed: {reason}"),
             Some(UpdateStatus::Checking) => "checking...".to_owned(),
+            Some(UpdateStatus::Applying) => "applying update...".to_owned(),
+            Some(UpdateStatus::Applied { commit }) => {
+                format!("update applied ({})", short_sha(commit))
+            }
             // Untracked skills show the static "No tracked source" line instead.
             Some(UpdateStatus::Untracked) => "no tracked source".to_owned(),
             Some(UpdateStatus::NotChecked) | None => "not checked yet".to_owned(),
@@ -494,6 +580,7 @@ impl SkillManagerApp {
                 if entry.source_type == "github" {
                     ui.add_space(4.0);
                     let checking = self.in_flight.contains(&skill.path);
+                    let applying = self.apply_in_flight.contains(&skill.path);
                     // ASCII dots match the "checking..." status line and
                     // avoid glyphs the UI font may lack.
                     let label = if checking {
@@ -504,15 +591,123 @@ impl SkillManagerApp {
                     // Disabled while this skill's check runs; other skills
                     // stay clickable.
                     if ui
-                        .add_enabled(!checking, egui::Button::new(label))
+                        .add_enabled(!checking && !applying, egui::Button::new(label))
                         .clicked()
                     {
                         let ctx = ui.ctx().clone();
                         self.start_single_check(&skill, &ctx);
                     }
+                    // The download button appears only for the cached
+                    // `UpdateAvailable` state: applying anything else (a
+                    // fresh check, an in-flight apply) has no known head.
+                    if let Some(UpdateStatus::UpdateAvailable { latest_commit }) =
+                        self.statuses.get(&skill.path)
+                    {
+                        let latest = latest_commit.clone();
+                        ui.add_space(4.0);
+                        if ui
+                            .add_enabled(
+                                !checking && !applying,
+                                egui::Button::new("Download update…"),
+                            )
+                            .clicked()
+                        {
+                            self.confirm_update = Some(skill.path.clone());
+                        }
+                        // Modal confirmation: repo plus current → new commit,
+                        // with a danger-styled apply and a cancel.
+                        if self.confirm_update.as_ref() == Some(&skill.path) {
+                            let mut close = false;
+                            let mut apply = false;
+                            egui::Window::new(format!("Update {}", skill.name))
+                                .collapsible(false)
+                                .resizable(false)
+                                .show(ui.ctx(), |ui| {
+                                    ui.label(format!("Repo: {}", entry.source));
+                                    ui.label(format!(
+                                        "Commit: {} → {}",
+                                        short_sha(&entry.commit),
+                                        short_sha(&latest)
+                                    ));
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        "This replaces the installed skill folder \nwith the new commit (the previous folder \nis kept as a backup until the lock update succeeds).",
+                                    );
+                                    ui.add_space(8.0);
+                                    ui.horizontal(|ui| {
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    egui::RichText::new("Apply update")
+                                                        .color(egui::Color32::WHITE),
+                                                )
+                                                .fill(egui::Color32::DARK_RED),
+                                            )
+                                            .clicked()
+                                        {
+                                            apply = true;
+                                        }
+                                        if ui.button("Cancel").clicked() {
+                                            close = true;
+                                        }
+                                    });
+                                });
+                            if apply {
+                                close = true;
+                                let ctx = ui.ctx().clone();
+                                self.start_apply(&skill, &latest, &ctx);
+                            }
+                            if close {
+                                self.confirm_update = None;
+                            }
+                        }
+                    }
                 }
             }
         }
+    }
+}
+
+/// Runs the full T3b apply pipeline for one skill on a worker thread.
+///
+/// `apply_update` (download + backup swap) → `update_entry` (lock rewrite)
+/// → `commit_backup_removal`. A lock-update failure rolls the previous
+/// folder back; every failure names whether a rollback happened.
+fn apply_one(skill: &InstalledSkill, latest: &str) -> UpdateStatus {
+    let Some(entry) = skill.tracked.as_ref() else {
+        return UpdateStatus::Failed("no tracked source for this skill".to_owned());
+    };
+    let Some(lock_path) = lockfile::lock_path() else {
+        return UpdateStatus::Failed("cannot locate the skill lock file".to_owned());
+    };
+    let outcome = match apply::apply_update(entry, latest, &skill.path) {
+        Ok(outcome) => outcome,
+        Err(reason) => return UpdateStatus::Failed(reason),
+    };
+    let now = lockfile::now_iso8601_utc_millis();
+    if let Err(reason) =
+        lockfile::update_entry(&lock_path, &skill.name, latest, &outcome.folder_hash, &now)
+    {
+        // The folder was swapped but the lock still names the old commit:
+        // restore the previous folder so disk and lock agree again.
+        return match apply::rollback(&outcome.backup_path, &skill.path) {
+            Ok(()) => UpdateStatus::Failed(format!(
+                "could not update lock: {reason}; rolled back to the previous folder"
+            )),
+            Err(rollback_reason) => UpdateStatus::Failed(format!(
+                "could not update lock: {reason}; ROLLBACK FAILED: {rollback_reason}"
+            )),
+        };
+    }
+    if let Err(reason) = apply::commit_backup_removal(&outcome.backup_path) {
+        log::warn!(
+            "update of `{}` applied but backup {} was left behind: {reason}",
+            skill.name,
+            outcome.backup_path.display()
+        );
+    }
+    UpdateStatus::Applied {
+        commit: latest.to_owned(),
     }
 }
 

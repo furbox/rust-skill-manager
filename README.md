@@ -32,8 +32,21 @@ explicitly. Rescan drops the channel, the in-flight set and the cache, so a
 stale worker can never overwrite fresh state. Rate-limit answers (HTTP 403/429)
 report the `x-ratelimit-reset` time when the server sends it ("resets at
 HH:MM UTC"), otherwise the plain retry message.
-Downloading/applying an update (T3b) and search/install (S3) are not
-implemented yet.
+Downloading/applying an update (T3b) is implemented: when the cached status is
+`UpdateAvailable`, the detail pane of a github-tracked skill shows a
+"Download update…" button that opens a confirmation modal (repo,
+current commit → new commit) with a danger-styled "Apply update" and
+"Cancel". Apply runs on one worker thread per skill path (double clicks
+are ignored) through download → backup swap → lock rewrite → backup
+removal, reporting `Applying` then `Applied { commit }` or
+`Failed(reason)` without ever blocking the UI; after success the app
+rescans so the detail shows the new commit and the status becomes
+`UpToDate`. Safety: tar-slip entries (`..`, absolute paths) abort the
+extraction, total output is capped at 100 MiB / 5000 entries, the previous
+folder is kept as a sibling backup until the lock rewrite succeeds (and
+restored on any later failure), and the lock file itself is rewritten
+atomically (temp file + rename) with a one-time `.bak` copy, preserving
+unknown keys and other entries. Search/install (S3) is not implemented yet.
 
 ## Requirements
 
@@ -71,7 +84,14 @@ src/main.rs   entry point: logger, window options, eframe::run_native
 src/app.rs    SkillManagerApp: state, persistence, panels
 src/skills.rs installed-skill scanner: frontmatter parser, scan, duplicates (std-only, tested)
 src/lockfile.rs installed-skill provenance: `~/.agents/.skill-lock.json` (v3) model,
-  join to installed skills by name (duplicates resolve to `.agents/skills`), tested
+  join to installed skills by name (duplicates resolve to `.agents/skills`),
+  atomic single-entry rewrite (`update_entry`, temp + rename, `.bak` copy)
+  and millis-precision UTC timestamps, tested
+src/skillhash.rs skill-folder content hash (SHA-256 over sorted `path/NUL/len/NUL/content`,
+  CRLF-normalized, `metadata.json`/`.git`/`__pycache__`/`__pypackages` excluded), tested
+src/apply.rs  update download + apply: GitHub tarball extraction limited to the skill
+  folder (tar-slip rejection, size/entry caps), atomic backup swap with rollback,
+  `apply_update` → lock update → backup removal pipeline, tested (no network)
 src/updates.rs  update check (check only): lock commit vs GitHub default-branch head
   (`ureq`), per-skill `check_one` on a background thread, per-path result cache
   with age, rate-limit reset reporting, tested; no downloads

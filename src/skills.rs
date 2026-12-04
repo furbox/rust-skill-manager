@@ -378,7 +378,12 @@ fn visit_dir(dir: &Path, root_path: &Path, root_label: &str, out: &mut Vec<Insta
             continue;
         };
         if kind.is_dir() {
-            visit_dir(&entry.path(), root_path, root_label, out);
+            // Hidden directories are never skills: they hold VCS data or this
+            // app's own `.<name>.backup-*` / `.<name>.incoming-*` work folders.
+            let hidden = entry.file_name().to_string_lossy().starts_with('.');
+            if !hidden {
+                visit_dir(&entry.path(), root_path, root_label, out);
+            }
         }
     }
 }
@@ -627,6 +632,31 @@ mod tests {
         let roots = scan(std::slice::from_ref(&root));
 
         assert_eq!(roots[0].skills.len(), 2);
+        cleanup(&root);
+    }
+
+    #[test]
+    fn scan_should_skip_hidden_directories() {
+        let root = temp_root("hidden");
+        write_skill_md(
+            &root,
+            "visible",
+            "---\nname: visible\ndescription: shown\n---\n",
+        );
+        write_skill_md(
+            &root,
+            ".visible.backup-123",
+            "---\nname: visible\ndescription: stale copy\n---\n",
+        );
+
+        let roots = scan(std::slice::from_ref(&root));
+
+        let names: Vec<&str> = roots[0]
+            .skills
+            .iter()
+            .map(|skill| skill.name.as_str())
+            .collect();
+        assert_eq!(names, ["visible"]);
         cleanup(&root);
     }
 
