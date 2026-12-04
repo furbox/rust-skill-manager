@@ -8,8 +8,10 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::lockfile::LockEntry;
+
 /// A single skill directory found on disk.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct InstalledSkill {
     /// Skill name from frontmatter (`name`), or the directory name when invalid.
     pub name: String,
@@ -35,6 +37,12 @@ pub struct InstalledSkill {
     pub author: Option<String>,
     /// Optional version from the nested `metadata` map.
     pub version: Option<String>,
+    /// Provenance from the skills CLI lock, when this skill is tracked.
+    ///
+    /// Filled by [`crate::lockfile::attach_lock`], never by [`scan`]:
+    /// `None` means the skill was not installed through the lock-tracked
+    /// path and therefore has no known source to check for updates.
+    pub tracked: Option<LockEntry>,
 }
 
 /// One scan root and the skills found inside it.
@@ -256,7 +264,7 @@ fn read_block_scalar(lines: &[&str], index: &mut usize, literal: bool, header: &
 /// `%USERPROFILE%` wins on Windows and `$HOME` elsewhere; each is tried as
 /// a fallback on the other platform, plus `%HOMEDRIVE%%HOMEPATH%` on
 /// Windows, so a single unset variable does not lose the roots.
-fn home_dir() -> Option<PathBuf> {
+pub(crate) fn home_dir() -> Option<PathBuf> {
     let candidate = std::env::var_os("USERPROFILE")
         .filter(|value| !value.is_empty())
         .or_else(|| std::env::var_os("HOME").filter(|value| !value.is_empty()))
@@ -403,6 +411,8 @@ fn load_skill(dir: &Path, root_path: &Path, root_label: &str) -> InstalledSkill 
         invalid_reason: None,
         author: None,
         version: None,
+        // Provenance joins later via `attach_lock`; scanning stays lock-free.
+        tracked: None,
     };
     let content = match std::fs::read_to_string(&skill_file) {
         Ok(content) => content,

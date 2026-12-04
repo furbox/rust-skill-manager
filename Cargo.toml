@@ -10,6 +10,8 @@ publish = false
 egui = "0.38.0"
 eframe = { version = "0.38.0", features = ["persistence"] }
 log = "0.4"
+serde_json = "1"
+ureq = "2"
 
 # App state persistence (window size, selected skill, ...) via eframe's `persistence` feature.
 serde = { version = "1.0", features = ["derive"] }

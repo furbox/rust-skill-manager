@@ -2,7 +2,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")] // hide console window on Windows in release
 
 mod app;
+mod lockfile;
 mod skills;
+mod updates;
 
 fn main() -> eframe::Result<()> {
     // Log to stderr (if you run with `RUST_LOG=debug`).

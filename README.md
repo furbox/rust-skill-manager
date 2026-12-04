@@ -13,8 +13,17 @@ search box. The detail pane shows name, description, root, paths, file count,
 human-readable size, modified date, author/version when present, plus clear warnings
 for invalid skills (with the reason) and duplicated names (with the other paths).
 When nothing is found, the detail pane says so and lists the scanned roots.
-Only UI state (search text, selected skill) is persisted; scan results are rebuilt
-on every startup. Update checks/downloads (S2) and search/install (S3) are not
+Only UI state (search text, selected skill) is persisted; scan results, lock
+joins and update statuses are rebuilt on every startup.
+
+T3a (S2, check only) done: on startup the app joins the
+`~/.agents/.skill-lock.json` lock (v3) to installed skills by name — a name
+present in several roots is tracked only for the `.agents/skills` copy, every
+other copy shows `[--]` ("No tracked source") — and the "Check updates"
+button compares each tracked skill's lock commit with its GitHub repo's
+default-branch head on a background thread, marking the sidebar
+`[ok]`/`[upd]`/`[err]`/`[chk]` and detailing the source in the detail pane.
+Downloading/applying an update (T3b) and search/install (S3) are not
 implemented yet.
 
 ## Requirements
@@ -52,6 +61,10 @@ The executable lands in `target/release/rust-skill-manager` (`.exe` on Windows).
 src/main.rs   entry point: logger, window options, eframe::run_native
 src/app.rs    SkillManagerApp: state, persistence, panels
 src/skills.rs installed-skill scanner: frontmatter parser, scan, duplicates (std-only, tested)
+src/lockfile.rs installed-skill provenance: `~/.agents/.skill-lock.json` (v3) model,
+  join to installed skills by name (duplicates resolve to `.agents/skills`), tested
+src/updates.rs  update check (check only): lock commit vs GitHub default-branch head
+  (`ureq`), background thread, per-skill status, tested; no downloads
 ```
 
 ## Cross-platform builds

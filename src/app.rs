@@ -4,11 +4,14 @@
 //! itself lives in [`crate::skills`]; this module only keeps the UI state
 //! (search text, selection) in persisted storage and rescans on startup.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::mpsc;
 
 use eframe::egui;
 
+use crate::lockfile;
 use crate::skills::{self, InstalledSkill, SkillRoot};
+use crate::updates::{self, UpdateStatus};
 
 /// Derives Deserialize/Serialize so we can persist app state on shutdown.
 #[derive(serde::Deserialize, serde::Serialize)]
@@ -24,6 +27,15 @@ pub struct SkillManagerApp {
     /// Skill names found more than once; derived from `roots` on rescan.
     #[serde(skip)]
     duplicates: HashSet<String>,
+    /// Latest update state per skill name; never persisted.
+    #[serde(skip)]
+    statuses: HashMap<String, UpdateStatus>,
+    /// Whether a background update check is running.
+    #[serde(skip)]
+    checking: bool,
+    /// Receives background check results; polled every frame.
+    #[serde(skip)]
+    update_rx: Option<mpsc::Receiver<Vec<(String, UpdateStatus)>>>,
 }
 
 impl Default for SkillManagerApp {
@@ -33,6 +45,9 @@ impl Default for SkillManagerApp {
             selected: None,
             roots: Vec::new(),
             duplicates: HashSet::new(),
+            statuses: HashMap::new(),
+            checking: false,
+            update_rx: None,
         };
         // A synchronous scan stays simple and fast enough for ~50 skills.
         app.rescan();
@@ -65,7 +80,36 @@ impl SkillManagerApp {
     /// Re-runs the scan and drops the selection when it no longer exists.
     fn rescan(&mut self) {
         self.roots = skills::scan(&skills::default_roots());
+        // The lock only records installs made through the skills CLI; a
+        // missing or unreadable lock leaves every skill untracked.
+        let lock = lockfile::lock_path().and_then(|path| match lockfile::load_skill_lock(&path) {
+            // Only the observed v3 shape is joined; anything newer stays
+            // untracked rather than misread.
+            Ok(Some(lock)) if lock.version != 3 => {
+                log::warn!(
+                    "ignoring skill lock with unexpected version {} at {}",
+                    lock.version,
+                    path.display()
+                );
+                None
+            }
+            Ok(lock) => lock,
+            Err(reason) => {
+                log::warn!("ignoring skill lock: {reason}");
+                None
+            }
+        });
+        lockfile::attach_lock(&mut self.roots, lock.as_ref());
         self.duplicates = skills::duplicate_names(&self.roots);
+        // Previous results may name skills that no longer exist; tracked
+        // skills restart from the explicit not-checked state.
+        self.statuses.clear();
+        for skill in self.roots.iter().flat_map(|root| root.skills.iter()) {
+            if skill.tracked.is_some() {
+                self.statuses
+                    .insert(skill.name.clone(), UpdateStatus::NotChecked);
+            }
+        }
         let selected_gone = self.selected.as_deref().is_some_and(|name| {
             !self
                 .roots
@@ -75,6 +119,99 @@ impl SkillManagerApp {
         });
         if selected_gone {
             self.selected = None;
+        }
+    }
+
+    /// Starts a background update check for all tracked skills.
+    ///
+    /// Runs `check_all` sequentially on a worker thread so the UI stays
+    /// responsive, then asks egui for a repaint when results arrive over
+    /// the channel. Does nothing while a check is already running or when
+    /// nothing is tracked.
+    fn start_update_check(&mut self, ctx: &egui::Context) {
+        if self.checking {
+            return;
+        }
+        // The worker owns a snapshot; statuses stay keyed by skill name.
+        let skills: Vec<InstalledSkill> = self
+            .roots
+            .iter()
+            .flat_map(|root| root.skills.iter().cloned())
+            .collect();
+        if skills.iter().all(|skill| skill.tracked.is_none()) {
+            return;
+        }
+        self.checking = true;
+        for skill in &skills {
+            if skill.tracked.is_some() {
+                self.statuses
+                    .insert(skill.name.clone(), UpdateStatus::Checking);
+            }
+        }
+        let (tx, rx) = mpsc::channel();
+        self.update_rx = Some(rx);
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let resolver = updates::GitHubResolver::new();
+            let results = updates::check_all(&skills, &resolver);
+            let _ = tx.send(results);
+            ctx.request_repaint();
+        });
+    }
+
+    /// Moves finished background results into `statuses` (polled each frame).
+    fn poll_update_results(&mut self) {
+        let Some(rx) = self.update_rx.as_ref() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(results) => {
+                for (name, status) in results {
+                    self.statuses.insert(name, status);
+                }
+                self.checking = false;
+                self.update_rx = None;
+            }
+            // The worker is still checking; keep waiting for its message.
+            Err(mpsc::TryRecvError::Empty) => {}
+            // The worker died without sending: release the button again.
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.checking = false;
+                self.update_rx = None;
+            }
+        }
+    }
+
+    /// ASCII marker for the skill's update state (`[ok]`/`[upd]`/`[err]`/
+    /// `[chk]`), or `[--]` for untracked skills with no known source.
+    /// `None` means tracked but not checked yet: no marker.
+    fn status_marker(&self, skill: &InstalledSkill) -> Option<&'static str> {
+        if skill.tracked.is_none() {
+            return Some("[--]");
+        }
+        match self.statuses.get(&skill.name) {
+            Some(UpdateStatus::UpToDate) => Some("[ok]"),
+            Some(UpdateStatus::UpdateAvailable { .. }) => Some("[upd]"),
+            Some(UpdateStatus::Failed(_)) => Some("[err]"),
+            Some(UpdateStatus::Checking) => Some("[chk]"),
+            // Untracked is covered by the early return above; kept for exhaustiveness.
+            Some(UpdateStatus::Untracked) => Some("[--]"),
+            Some(UpdateStatus::NotChecked) | None => None,
+        }
+    }
+
+    /// One-line description of the skill's update state for the detail pane.
+    fn status_line(&self, skill: &InstalledSkill) -> String {
+        match self.statuses.get(&skill.name) {
+            Some(UpdateStatus::UpToDate) => "up to date".to_owned(),
+            Some(UpdateStatus::UpdateAvailable { latest_commit }) => {
+                format!("update available (latest {})", short_sha(latest_commit))
+            }
+            Some(UpdateStatus::Failed(reason)) => format!("check failed: {reason}"),
+            Some(UpdateStatus::Checking) => "checking...".to_owned(),
+            // Untracked skills show the static "No tracked source" line instead.
+            Some(UpdateStatus::Untracked) => "no tracked source".to_owned(),
+            Some(UpdateStatus::NotChecked) | None => "not checked yet".to_owned(),
         }
     }
 
@@ -115,16 +252,30 @@ impl SkillManagerApp {
                 self.rescan();
             }
 
+            // Disabled while a check runs; results arrive via `poll_update_results`.
+            if ui
+                .add_enabled(!self.checking, egui::Button::new("Check updates"))
+                .clicked()
+            {
+                let ctx = ui.ctx().clone();
+                self.start_update_check(&ctx);
+            }
+
             egui::widgets::global_theme_preference_buttons(ui);
         });
     }
 
     /// Sidebar label for a skill: stable ASCII markers so no font glyphs are
-    /// required (`[!]` invalid, `[dup]` duplicated name).
+    /// required (`[!]` invalid, `[dup]` duplicated name, `[ok]`/`[upd]`/
+    /// `[err]`/`[chk]` update state, `[--]` untracked).
     fn sidebar_label(&self, skill: &InstalledSkill) -> String {
         let mut label = String::new();
         if !skill.valid {
             label.push_str("[!] ");
+        }
+        if let Some(marker) = self.status_marker(skill) {
+            label.push_str(marker);
+            label.push(' ');
         }
         label.push_str(&skill.name);
         if self.duplicates.contains(&skill.name) {
@@ -267,7 +418,39 @@ impl SkillManagerApp {
                     ui.end_row();
                 }
             });
+        ui.add_space(8.0);
+        ui.separator();
+        ui.strong("Source");
+        match skill.tracked.as_ref() {
+            None => {
+                ui.label("No tracked source (not installed through the skills CLI lock)");
+            }
+            Some(entry) => {
+                egui::Grid::new("skill-source")
+                    .num_columns(2)
+                    .spacing([12.0, 4.0])
+                    .show(ui, |ui| {
+                        ui.label("Repo:");
+                        ui.label(&entry.source);
+                        ui.end_row();
+                        ui.label("Installed commit:");
+                        ui.label(short_sha(&entry.commit));
+                        ui.end_row();
+                        ui.label("Installed:");
+                        ui.label(&entry.installed_at);
+                        ui.end_row();
+                        ui.label("Status:");
+                        ui.label(self.status_line(skill));
+                        ui.end_row();
+                    });
+            }
+        }
     }
+}
+
+/// First 7 characters of a commit SHA for compact display.
+fn short_sha(sha: &str) -> String {
+    sha.chars().take(7).collect()
 }
 
 impl eframe::App for SkillManagerApp {
@@ -278,6 +461,7 @@ impl eframe::App for SkillManagerApp {
 
     /// Called each time the UI needs repainting, which may be many times per second.
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.poll_update_results();
         egui::Panel::top("top_panel").show(ui, |ui| self.top_bar(ui));
 
         egui::Panel::left("sidebar")
