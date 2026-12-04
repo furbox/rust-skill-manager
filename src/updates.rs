@@ -138,7 +138,9 @@ pub fn check_one(skill: &InstalledSkill, resolver: &dyn HeadResolver) -> UpdateS
 /// untracked one.
 // WHY: the app checks one skill at a time now, so only the tests call this;
 // it stays as the batch contract with its behavior pinned by those tests.
-#[expect(dead_code)]
+// The expectation applies outside `test` only: under `cargo test` the tests
+// above use it, which would unfulfill a plain `#[expect]`.
+#[cfg_attr(not(test), expect(dead_code))]
 pub fn check_all(
     skills: &[InstalledSkill],
     resolver: &dyn HeadResolver,

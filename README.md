@@ -37,7 +37,7 @@ Downloading/applying an update (T3b) is implemented: when the cached status is
 "Download update…" button that opens a confirmation modal (repo,
 current commit → new commit) with a danger-styled "Apply update" and
 "Cancel". Apply runs on one worker thread per skill path (double clicks
-are ignored) through download → backup swap → lock rewrite → backup
+are ignored) through download → hash → backup swap → lock rewrite → backup
 removal, reporting `Applying` then `Applied { commit }` or
 `Failed(reason)` without ever blocking the UI; after success the app
 rescans so the detail shows the new commit and the status becomes

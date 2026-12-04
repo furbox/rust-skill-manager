@@ -55,11 +55,38 @@ pub fn download_skill_folder(entry: &LockEntry, commit: &str, dest: &Path) -> Re
 /// `skills/my-skill/`); the leading `<repo>-<sha>/` tarball component is
 /// stripped first. Tar-slip entries (`..`, absolute paths) are rejected with
 /// an error, non-regular entries are skipped, and `dest` is removed on any
-/// failure. `dest` must contain `SKILL.md` afterwards.
+/// failure. `dest` must contain `SKILL.md` afterwards. Extraction is
+/// capped by [`MAX_EXTRACT_BYTES`] and [`MAX_ENTRY_COUNT`]; see
+/// [`extract_skill_folder_with_limits`] for the enforced implementation.
 pub fn extract_skill_folder<R: Read>(
     reader: R,
     folder_prefix: &str,
     dest: &Path,
+) -> Result<(), String> {
+    extract_skill_folder_with_limits(
+        reader,
+        folder_prefix,
+        dest,
+        MAX_EXTRACT_BYTES,
+        MAX_ENTRY_COUNT,
+    )
+}
+
+/// Extracts only `folder_prefix` from a tarball stream into `dest`, with
+/// caller-chosen abuse caps.
+///
+/// Same contract as [`extract_skill_folder`], except the total extracted
+/// bytes must stay at or below `max_bytes` and the kept entry count at or
+/// below `max_entries`; exceeding either aborts with an error and removes
+/// `dest`. [`extract_skill_folder`] calls this with [`MAX_EXTRACT_BYTES`]
+/// and [`MAX_ENTRY_COUNT`]; tests pass small caps to prove enforcement
+/// without building a 100 MiB / 5000-entry archive.
+pub fn extract_skill_folder_with_limits<R: Read>(
+    reader: R,
+    folder_prefix: &str,
+    dest: &Path,
+    max_bytes: u64,
+    max_entries: u64,
 ) -> Result<(), String> {
     // WHY: the caller treats `dest` as all-or-nothing, so a failed extract
     // removes it instead of leaving a partial folder behind.
@@ -93,7 +120,7 @@ pub fn extract_skill_folder<R: Read>(
                 std::fs::create_dir_all(&out)
                     .map_err(|error| format!("cannot create {}: {error}", out.display()))?;
                 kept = kept.saturating_add(1);
-                enforce_count(kept)?;
+                enforce_count(kept, max_entries)?;
                 continue;
             }
             if !kind.is_file() {
@@ -103,14 +130,13 @@ pub fn extract_skill_folder<R: Read>(
             }
             let size = item.header().size().unwrap_or(0);
             total_bytes = total_bytes.saturating_add(size);
-            if total_bytes > MAX_EXTRACT_BYTES {
+            if total_bytes > max_bytes {
                 return Err(format!(
-                    "tarball exceeds {} bytes, refusing to extract",
-                    MAX_EXTRACT_BYTES
+                    "tarball exceeds {max_bytes} bytes, refusing to extract"
                 ));
             }
             kept = kept.saturating_add(1);
-            enforce_count(kept)?;
+            enforce_count(kept, max_entries)?;
             if let Some(parent) = out.parent() {
                 std::fs::create_dir_all(parent)
                     .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
@@ -182,10 +208,10 @@ fn reject_unsafe(relative: &Path) -> Result<(), String> {
 }
 
 /// Enforces the entry-count extraction cap.
-fn enforce_count(kept: u64) -> Result<(), String> {
-    if kept > MAX_ENTRY_COUNT {
+fn enforce_count(kept: u64, max_entries: u64) -> Result<(), String> {
+    if kept > max_entries {
         return Err(format!(
-            "tarball exceeds {MAX_ENTRY_COUNT} entries, refusing to extract"
+            "tarball exceeds {max_entries} entries, refusing to extract"
         ));
     }
     Ok(())
@@ -255,8 +281,12 @@ pub fn replace_skill_dir(current: &Path, incoming: &Path) -> Result<PathBuf, Str
 
 /// Downloads `latest_commit` and swaps it into `skill_dir`.
 ///
-/// Returns the backup path plus the new folder hash. The caller must next
-/// update the lock ([`crate::lockfile::update_entry`]) and only then call
+/// Returns the backup path plus the new folder hash. The folder hash is
+/// computed on the downloaded incoming folder *before* the swap (the hash
+/// is content-based, so it equals the hash after the rename); a hash
+/// failure therefore leaves the current folder untouched, removes the
+/// incoming folder and returns `Err`. The caller must next update the lock
+/// ([`crate::lockfile::update_entry`]) and only then call
 /// [`commit_backup_removal`]; on any later failure call [`rollback`].
 pub fn apply_update(
     entry: &LockEntry,
@@ -274,9 +304,26 @@ pub fn apply_update(
     // A stale incoming from a crashed run must not mix with fresh content.
     let _ = std::fs::remove_dir_all(&incoming);
     download_skill_folder(entry, latest_commit, &incoming)?;
-    let backup = replace_skill_dir(skill_dir, &incoming)?;
-    let folder_hash = crate::skillhash::skill_folder_hash(skill_dir)
-        .map_err(|error| format!("cannot hash {}: {error}", skill_dir.display()))?;
+    apply_staged_update(&incoming, skill_dir, crate::skillhash::skill_folder_hash)
+}
+
+/// Hashes a downloaded `incoming` folder and swaps it into `skill_dir`.
+///
+/// The hash runs before the swap so a hash failure cannot leave disk and
+/// lock inconsistent (see [`apply_update`]). Takes the hash function as a
+/// parameter so tests can stub a hashing failure without an unreadable
+/// folder; production passes [`crate::skillhash::skill_folder_hash`].
+fn apply_staged_update(
+    incoming: &Path,
+    skill_dir: &Path,
+    hash_folder: impl FnOnce(&Path) -> Result<String, String>,
+) -> Result<ApplyOutcome, String> {
+    let folder_hash = hash_folder(incoming).map_err(|error| {
+        // The current folder was never touched: drop the failed download.
+        let _ = std::fs::remove_dir_all(incoming);
+        format!("cannot hash {}: {error}", incoming.display())
+    })?;
+    let backup = replace_skill_dir(skill_dir, incoming)?;
     Ok(ApplyOutcome {
         backup_path: backup,
         folder_hash,
@@ -378,19 +425,6 @@ mod tests {
 
     fn cleanup(path: &Path) {
         let _ = std::fs::remove_dir_all(path);
-    }
-
-    fn test_entry() -> LockEntry {
-        LockEntry {
-            source: "owner/repo".to_owned(),
-            source_type: "github".to_owned(),
-            source_url: "https://github.com/owner/repo.git".to_owned(),
-            commit: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
-            skill_path: "skills/my-skill/SKILL.md".to_owned(),
-            skill_folder_hash: "hash".to_owned(),
-            installed_at: "2026-01-01T00:00:00Z".to_owned(),
-            updated_at: "2026-02-01T00:00:00Z".to_owned(),
-        }
     }
 
     /// Builds an in-memory `.tar.gz` with `files` under `top/`.
@@ -543,6 +577,119 @@ mod tests {
 
         assert!(current.join("old.txt").is_file());
         assert!(!backup.exists());
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn extract_skill_folder_should_reject_more_entries_than_the_limit() {
+        let dir = temp_dir("cap-count");
+        let dest = dir.join("dest");
+        // Five kept entries against a limit of three: the fourth kept
+        // entry must abort the extraction.
+        let archive = tar_gz(
+            "repo-abc",
+            &[
+                ("skills/my-skill/SKILL.md", "# hi\n"),
+                ("skills/my-skill/a.md", "a\n"),
+                ("skills/my-skill/b.md", "b\n"),
+                ("skills/my-skill/c.md", "c\n"),
+                ("skills/my-skill/d.md", "d\n"),
+            ],
+        );
+
+        let err = extract_skill_folder_with_limits(
+            archive.as_slice(),
+            "skills/my-skill/",
+            &dest,
+            u64::MAX,
+            3,
+        )
+        .unwrap_err();
+
+        assert!(
+            err.contains("entries"),
+            "error should name the entry cap: {err}"
+        );
+        assert!(!dest.exists(), "failed extraction must remove dest");
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn extract_skill_folder_should_reject_total_size_above_the_limit() {
+        let dir = temp_dir("cap-bytes");
+        let dest = dir.join("dest");
+        // Two 6-byte files against a 10-byte limit: the declared header
+        // sizes alone exceed the cap before any content is read.
+        let archive = tar_gz(
+            "repo-abc",
+            &[
+                ("skills/my-skill/SKILL.md", "123456"),
+                ("skills/my-skill/b.md", "123456"),
+            ],
+        );
+
+        let err = extract_skill_folder_with_limits(
+            archive.as_slice(),
+            "skills/my-skill/",
+            &dest,
+            10,
+            u64::MAX,
+        )
+        .unwrap_err();
+
+        assert!(
+            err.contains("bytes"),
+            "error should name the byte cap: {err}"
+        );
+        assert!(!dest.exists(), "failed extraction must remove dest");
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn staged_update_should_leave_current_untouched_when_hashing_fails() {
+        let dir = temp_dir("hash-fail");
+        let current = dir.join("my-skill");
+        let incoming = dir.join("incoming");
+        std::fs::create_dir_all(&current).unwrap();
+        std::fs::write(current.join("old.txt"), "old").unwrap();
+        std::fs::create_dir_all(&incoming).unwrap();
+        std::fs::write(incoming.join("SKILL.md"), "new").unwrap();
+
+        // The stub stands in for an unreadable incoming folder: hashing
+        // must fail before any swap touches `current`.
+        let err = apply_staged_update(&incoming, &current, |_| Err("boom".to_owned())).unwrap_err();
+
+        assert!(
+            err.contains("boom"),
+            "error should carry the hash reason: {err}"
+        );
+        assert!(
+            current.join("old.txt").is_file(),
+            "a hash failure must leave the current folder untouched"
+        );
+        assert!(!incoming.exists(), "a hash failure must remove incoming");
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn staged_update_should_swap_after_a_successful_hash() {
+        let dir = temp_dir("hash-ok");
+        let current = dir.join("my-skill");
+        let incoming = dir.join("incoming");
+        std::fs::create_dir_all(&current).unwrap();
+        std::fs::write(current.join("old.txt"), "old").unwrap();
+        std::fs::create_dir_all(&incoming).unwrap();
+        std::fs::write(incoming.join("SKILL.md"), "new\n").unwrap();
+
+        let outcome =
+            apply_staged_update(&incoming, &current, crate::skillhash::skill_folder_hash).unwrap();
+
+        assert!(current.join("SKILL.md").is_file());
+        assert!(outcome.backup_path.join("old.txt").is_file());
+        assert_eq!(
+            outcome.folder_hash,
+            crate::skillhash::skill_folder_hash(&current).unwrap()
+        );
         cleanup(&dir);
     }
 }

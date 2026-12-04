@@ -9,6 +9,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use crate::skills::SkillRoot;
 
@@ -192,6 +193,14 @@ fn unix_millis() -> u128 {
         .unwrap_or(0)
 }
 
+/// Process-wide lock serializing lock-file rewrites.
+///
+/// Concurrent applies to different skills would otherwise run unsynchronized
+/// read-modify-write cycles on the same file, so the last writer silently
+/// drops the other skill's commit/hash update. Held for the whole
+/// read-modify-write of [`update_entry`] (and any future lock writer).
+static LOCK_WRITE: Mutex<()> = Mutex::new(());
+
 /// Rewrites one lock entry's commit, folder hash and update time.
 ///
 /// Reads the whole file as `serde_json::Value` so unknown keys and other
@@ -205,6 +214,13 @@ pub fn update_entry(
     folder_hash: &str,
     now_iso: &str,
 ) -> Result<(), String> {
+    // WHY: one apply in flight per path is not enough — two applies to
+    // *different* skills still share this file, so the whole read-modify-
+    // write runs under the process-wide lock; poisoning is impossible here
+    // (no panic holds the guard), hence the poison is simply reclaimed.
+    let _guard = LOCK_WRITE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let raw = std::fs::read_to_string(lock_path)
         .map_err(|error| format!("cannot read lock at {}: {error}", lock_path.display()))?;
     let mut value: serde_json::Value = serde_json::from_str(&raw)
@@ -241,10 +257,16 @@ pub fn update_entry(
     let mut rendered = serde_json::to_string_pretty(&value)
         .map_err(|error| format!("cannot render lock at {}: {error}", lock_path.display()))?;
     rendered.push('\n');
-    // Sibling temp name that keeps the original file name intact.
+    // Sibling temp name that keeps the original file name intact; the
+    // thread id keeps two serialized writers inside the same millisecond
+    // from colliding on one temp file.
     let tmp = {
         let mut name = lock_path.as_os_str().to_owned();
-        name.push(format!(".tmp-{}", unix_millis()));
+        name.push(format!(
+            ".tmp-{}-{:?}",
+            unix_millis(),
+            std::thread::current().id()
+        ));
         PathBuf::from(name)
     };
     std::fs::write(&tmp, rendered)
@@ -525,5 +547,50 @@ mod tests {
         let time = UNIX_EPOCH + Duration::new(1_796_356_518, 218_000_000);
 
         assert_eq!(format_iso8601_millis(time), "2026-12-04T03:55:18.218Z");
+    }
+
+    #[test]
+    fn update_entry_should_keep_concurrent_updates_to_different_skills() {
+        use std::sync::{Arc, Barrier};
+        // Two threads rewrite two different entries 50 times each, starting
+        // together so their read-modify-write cycles overlap; without a
+        // process-wide lock the last writer silently drops the other's
+        // commit/hash update.
+        let dir = temp_dir("concurrent");
+        let path = Arc::new(dir.join(".skill-lock.json"));
+        std::fs::write(path.as_path(), V3_FIXTURE).unwrap();
+        let barrier = Arc::new(Barrier::new(2));
+        let worker = |name: &str, tag: &str| {
+            let path = Arc::clone(&path);
+            let barrier = Arc::clone(&barrier);
+            let name = name.to_owned();
+            let tag = tag.to_owned();
+            std::thread::spawn(move || {
+                barrier.wait();
+                for index in 0..50 {
+                    let commit = format!("{tag}-commit-{index:03}");
+                    let hash = format!("{tag}-hash-{index:03}");
+                    update_entry(&path, &name, &commit, &hash, "2026-12-04T00:00:00.000Z").unwrap();
+                }
+            })
+        };
+        let first = worker("skill-a", "a");
+        let second = worker("skill-b", "b");
+        first.join().unwrap();
+        second.join().unwrap();
+
+        let raw = std::fs::read_to_string(path.as_path()).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(
+            value["skills"]["skill-a"]["commit"].as_str(),
+            Some("a-commit-049"),
+            "concurrent rewrite dropped skill-a's last update"
+        );
+        assert_eq!(
+            value["skills"]["skill-b"]["commit"].as_str(),
+            Some("b-commit-049"),
+            "concurrent rewrite dropped skill-b's last update"
+        );
+        cleanup(&dir);
     }
 }
