@@ -46,7 +46,26 @@ extraction, total output is capped at 100 MiB / 5000 entries, the previous
 folder is kept as a sibling backup until the lock rewrite succeeds (and
 restored on any later failure), and the lock file itself is rewritten
 atomically (temp file + rename) with a one-time `.bak` copy, preserving
-unknown keys and other entries. Search/install (S3) is not implemented yet.
+unknown keys and other entries.
+
+T5 (S3 + S6) done: search + install. The top bar toggles the central panel
+between "Installed" and "Discover" (the sidebar stays for Installed).
+Discover searches skills.sh (`GET /api/search?q=`, name/source/installs plus
+an `[installed]` marker by name), and selecting a hit resolves the skill
+folder with the GitHub Trees API (shallowest exact `<skillId>/` match wins;
+same-depth ties are offered as choices; `SKILL.md` at the repo root means a
+repo-root skill) and previews the raw `SKILL.md` (frontmatter description
+plus a ~2 KB head). "Install…" opens a confirmation modal (repo, skill
+path, commit, destination) and installs on a worker thread: GitHub tarball
+at the head commit → extract into `~/.agents/skills/<name>` (refuses when
+the folder already exists) → folder hash → insert the lock entry through
+the shared atomic lock writer (same mutex, `.bak`, unknown-key
+preservation; `installedAt = updatedAt = now`, `pluginName` = skill id).
+Files land first, lock second: a lock failure after the move keeps the
+folder and reports `InstalledWithoutLock` (rescan hint; updates show
+"untracked" until the entry is added). All network runs on worker threads
+with progress states; rate-limit failures surface the reset message like
+the update check. Rescan runs automatically after every install.
 
 ## Requirements
 
@@ -95,6 +114,14 @@ src/apply.rs  update download + apply: GitHub tarball extraction limited to the 
 src/updates.rs  update check (check only): lock commit vs GitHub default-branch head
   (`ureq`), per-skill `check_one` on a background thread, per-path result cache
   with age, rate-limit reset reporting, tested; no downloads
+src/discover.rs search + resolve + preview: skills.sh search client (`parse_search_response`,
+  URL-encoded query), pure `resolve_skill_path` over a GitHub Trees response
+  (shallowest exact match, ties offered, repo-root skill, direct-path hint),
+  `GithubRepo` tree/preview fetches reusing the check flow's resolver, tested (no network)
+src/install.rs  install flow: tarball at head commit into `~/.agents/skills/<name>`
+  (refuses existing folders, no backup needed), folder hash, lock insert via the
+  shared writer; lock failure keeps the folder (`InstalledWithoutLock`), tested
+  with an injected in-memory tarball (no network)
 ```
 
 ## Cross-platform builds

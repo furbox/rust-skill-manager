@@ -201,18 +201,43 @@ fn unix_millis() -> u128 {
 /// read-modify-write of [`update_entry`] (and any future lock writer).
 static LOCK_WRITE: Mutex<()> = Mutex::new(());
 
-/// Rewrites one lock entry's commit, folder hash and update time.
+/// New lock entry for a freshly installed skill (T5 install flow).
 ///
-/// Reads the whole file as `serde_json::Value` so unknown keys and other
-/// entries survive untouched, then writes atomically: pretty JSON (2-space
-/// indent, trailing newline) to `<lock_path>.tmp-<millis>`, `fs::rename`
-/// over the original, after copying the original once to `<lock_path>.bak`.
-pub fn update_entry(
+/// Same keys the `skills` CLI writes, so the app and the CLI keep sharing
+/// one source of truth; both dates are the install moment.
+#[derive(Debug, Clone)]
+pub struct NewLockEntry {
+    /// Source repository as `owner/repo`.
+    pub source: String,
+    /// Source kind; installs through this app are always `"github"`.
+    pub source_type: String,
+    /// Clone URL of the source repository.
+    pub source_url: String,
+    /// Full commit SHA the skill was installed at.
+    pub commit: String,
+    /// Path of `SKILL.md` inside the source repository.
+    pub skill_path: String,
+    /// Hash of the installed skill folder.
+    pub skill_folder_hash: String,
+    /// When the skill was installed (ISO-8601).
+    pub installed_at: String,
+    /// When the skill was last updated (ISO-8601); equals installed-at.
+    pub updated_at: String,
+    /// Skill id the entry was installed from (search result `skillId`).
+    pub plugin_name: String,
+}
+
+/// Runs `mutate` against the lock file, then writes it back atomically.
+///
+/// Shared by [`update_entry`] (T3b: rewrite one entry) and [`add_entry`]
+/// (T5: insert one entry): the whole read-modify-write runs under the
+/// process-wide [`LOCK_WRITE`] mutex, unknown keys and other entries
+/// survive untouched, and the write is atomic (pretty JSON with 2-space
+/// indent plus trailing newline to `<lock_path>.tmp-<millis>`, one-time
+/// copy to `<lock_path>.bak`, `fs::rename` over the original).
+fn write_lock_file(
     lock_path: &Path,
-    name: &str,
-    commit: &str,
-    folder_hash: &str,
-    now_iso: &str,
+    mutate: impl FnOnce(&mut serde_json::Value) -> Result<(), String>,
 ) -> Result<(), String> {
     // WHY: one apply in flight per path is not enough — two applies to
     // *different* skills still share this file, so the whole read-modify-
@@ -225,34 +250,7 @@ pub fn update_entry(
         .map_err(|error| format!("cannot read lock at {}: {error}", lock_path.display()))?;
     let mut value: serde_json::Value = serde_json::from_str(&raw)
         .map_err(|error| format!("cannot parse lock at {}: {error}", lock_path.display()))?;
-    let skills = value
-        .get_mut("skills")
-        .and_then(|skills| skills.as_object_mut());
-    let Some(skills) = skills else {
-        return Err(format!(
-            "lock at {} has no `skills` map",
-            lock_path.display()
-        ));
-    };
-    let entry = skills.get_mut(name).and_then(|entry| entry.as_object_mut());
-    let Some(entry) = entry else {
-        return Err(format!(
-            "lock at {} has no entry for `{name}`",
-            lock_path.display()
-        ));
-    };
-    entry.insert(
-        "commit".to_owned(),
-        serde_json::Value::String(commit.to_owned()),
-    );
-    entry.insert(
-        "skillFolderHash".to_owned(),
-        serde_json::Value::String(folder_hash.to_owned()),
-    );
-    entry.insert(
-        "updatedAt".to_owned(),
-        serde_json::Value::String(now_iso.to_owned()),
-    );
+    mutate(&mut value)?;
     // Two-space pretty JSON plus a trailing newline, like the CLI writes.
     let mut rendered = serde_json::to_string_pretty(&value)
         .map_err(|error| format!("cannot render lock at {}: {error}", lock_path.display()))?;
@@ -292,6 +290,113 @@ pub fn update_entry(
         )
     })?;
     Ok(())
+}
+
+/// Rewrites one lock entry's commit, folder hash and update time.
+///
+/// Behavior is unchanged from T3b: only the three keys move, everything
+/// else (including unknown keys) survives via [`write_lock_file`].
+pub fn update_entry(
+    lock_path: &Path,
+    name: &str,
+    commit: &str,
+    folder_hash: &str,
+    now_iso: &str,
+) -> Result<(), String> {
+    write_lock_file(lock_path, |value| {
+        let skills = value
+            .get_mut("skills")
+            .and_then(|skills| skills.as_object_mut());
+        let Some(skills) = skills else {
+            return Err(format!(
+                "lock at {} has no `skills` map",
+                lock_path.display()
+            ));
+        };
+        let entry = skills.get_mut(name).and_then(|entry| entry.as_object_mut());
+        let Some(entry) = entry else {
+            return Err(format!(
+                "lock at {} has no entry for `{name}`",
+                lock_path.display()
+            ));
+        };
+        entry.insert(
+            "commit".to_owned(),
+            serde_json::Value::String(commit.to_owned()),
+        );
+        entry.insert(
+            "skillFolderHash".to_owned(),
+            serde_json::Value::String(folder_hash.to_owned()),
+        );
+        entry.insert(
+            "updatedAt".to_owned(),
+            serde_json::Value::String(now_iso.to_owned()),
+        );
+        Ok(())
+    })
+}
+
+/// Inserts a new lock entry for a freshly installed skill.
+///
+/// Errors when `name` is already present (the skill is installed — the
+/// user should check for updates instead) and when `skills` is not a map.
+/// Shares the atomic write path with [`update_entry`].
+pub fn add_entry(lock_path: &Path, name: &str, entry: NewLockEntry) -> Result<(), String> {
+    write_lock_file(lock_path, |value| {
+        let skills = value
+            .get_mut("skills")
+            .and_then(|skills| skills.as_object_mut());
+        let Some(skills) = skills else {
+            return Err(format!(
+                "lock at {} has no `skills` map",
+                lock_path.display()
+            ));
+        };
+        if skills.contains_key(name) {
+            return Err(format!(
+                "`{name}` is already installed — check for updates instead"
+            ));
+        }
+        let mut object = serde_json::Map::new();
+        object.insert(
+            "source".to_owned(),
+            serde_json::Value::String(entry.source.clone()),
+        );
+        object.insert(
+            "sourceType".to_owned(),
+            serde_json::Value::String(entry.source_type.clone()),
+        );
+        object.insert(
+            "sourceUrl".to_owned(),
+            serde_json::Value::String(entry.source_url.clone()),
+        );
+        object.insert(
+            "commit".to_owned(),
+            serde_json::Value::String(entry.commit.clone()),
+        );
+        object.insert(
+            "skillPath".to_owned(),
+            serde_json::Value::String(entry.skill_path.clone()),
+        );
+        object.insert(
+            "skillFolderHash".to_owned(),
+            serde_json::Value::String(entry.skill_folder_hash.clone()),
+        );
+        object.insert(
+            "installedAt".to_owned(),
+            serde_json::Value::String(entry.installed_at.clone()),
+        );
+        object.insert(
+            "updatedAt".to_owned(),
+            serde_json::Value::String(entry.updated_at.clone()),
+        );
+        object.insert(
+            "pluginName".to_owned(),
+            serde_json::Value::String(entry.plugin_name.clone()),
+        );
+        skills.insert(name.to_owned(), serde_json::Value::Object(object));
+        Ok(())
+    })
 }
 
 #[cfg(test)]
@@ -536,6 +641,117 @@ mod tests {
         assert!(
             err.contains("no-such-skill"),
             "error should name entry: {err}"
+        );
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn add_entry_should_insert_all_keys_and_preserve_unknown_keys() {
+        let dir = temp_dir("add");
+        let path = dir.join(".skill-lock.json");
+        std::fs::write(&path, V3_FIXTURE).unwrap();
+        let entry = NewLockEntry {
+            source: "owner-c/repo-c".to_owned(),
+            source_type: "github".to_owned(),
+            source_url: "https://github.com/owner-c/repo-c.git".to_owned(),
+            commit: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".to_owned(),
+            skill_path: "skills/skill-c/SKILL.md".to_owned(),
+            skill_folder_hash: "ffffffffffffffffffffffffffffffffffffffff".to_owned(),
+            installed_at: "2026-12-04T00:00:00.000Z".to_owned(),
+            updated_at: "2026-12-04T00:00:00.000Z".to_owned(),
+            plugin_name: "skill-c".to_owned(),
+        };
+
+        add_entry(&path, "skill-c", entry).unwrap();
+
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let inserted = &value["skills"]["skill-c"];
+        assert_eq!(inserted["source"].as_str(), Some("owner-c/repo-c"));
+        assert_eq!(inserted["sourceType"].as_str(), Some("github"));
+        assert_eq!(
+            inserted["sourceUrl"].as_str(),
+            Some("https://github.com/owner-c/repo-c.git")
+        );
+        assert_eq!(
+            inserted["commit"].as_str(),
+            Some("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee")
+        );
+        assert_eq!(
+            inserted["skillPath"].as_str(),
+            Some("skills/skill-c/SKILL.md")
+        );
+        assert_eq!(
+            inserted["skillFolderHash"].as_str(),
+            Some("ffffffffffffffffffffffffffffffffffffffff")
+        );
+        assert_eq!(
+            inserted["installedAt"].as_str(),
+            Some("2026-12-04T00:00:00.000Z")
+        );
+        assert_eq!(
+            inserted["updatedAt"].as_str(),
+            Some("2026-12-04T00:00:00.000Z")
+        );
+        assert_eq!(inserted["pluginName"].as_str(), Some("skill-c"));
+        // Untouched entry and unknown keys survive.
+        assert_eq!(
+            value["skills"]["skill-a"]["commit"].as_str(),
+            Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        );
+        assert_eq!(value["lastSelectedAgents"][0].as_str(), Some("pi"));
+        assert!(raw.ends_with('\n'));
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn add_entry_should_reject_a_name_that_is_already_installed() {
+        let dir = temp_dir("add-existing");
+        let path = dir.join(".skill-lock.json");
+        std::fs::write(&path, V3_FIXTURE).unwrap();
+        let entry = NewLockEntry {
+            source: "owner-x/repo-x".to_owned(),
+            source_type: "github".to_owned(),
+            source_url: "https://github.com/owner-x/repo-x.git".to_owned(),
+            commit: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".to_owned(),
+            skill_path: "skills/skill-a/SKILL.md".to_owned(),
+            skill_folder_hash: "ffffffffffffffffffffffffffffffffffffffff".to_owned(),
+            installed_at: "2026-12-04T00:00:00.000Z".to_owned(),
+            updated_at: "2026-12-04T00:00:00.000Z".to_owned(),
+            plugin_name: "skill-a".to_owned(),
+        };
+
+        let err = add_entry(&path, "skill-a", entry).unwrap_err();
+
+        assert!(
+            err.contains("already installed"),
+            "error should refuse the duplicate: {err}"
+        );
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn add_entry_should_refuse_a_lock_without_a_skills_map() {
+        let dir = temp_dir("add-no-map");
+        let path = dir.join(".skill-lock.json");
+        std::fs::write(&path, r#"{"version": 3, "skills": []}"#).unwrap();
+        let entry = NewLockEntry {
+            source: "owner-c/repo-c".to_owned(),
+            source_type: "github".to_owned(),
+            source_url: "https://github.com/owner-c/repo-c.git".to_owned(),
+            commit: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".to_owned(),
+            skill_path: "skills/skill-c/SKILL.md".to_owned(),
+            skill_folder_hash: "ffffffffffffffffffffffffffffffffffffffff".to_owned(),
+            installed_at: "2026-12-04T00:00:00.000Z".to_owned(),
+            updated_at: "2026-12-04T00:00:00.000Z".to_owned(),
+            plugin_name: "skill-c".to_owned(),
+        };
+
+        let err = add_entry(&path, "skill-c", entry).unwrap_err();
+
+        assert!(
+            err.contains("`skills`"),
+            "error should name the missing map: {err}"
         );
         cleanup(&dir);
     }

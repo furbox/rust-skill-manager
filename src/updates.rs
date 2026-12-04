@@ -179,16 +179,7 @@ impl Default for GitHubResolver {
 
 impl HeadResolver for GitHubResolver {
     fn head_commit(&self, source: &str) -> Result<String, String> {
-        let repo: serde_json::Value =
-            self.get_json(&format!("https://api.github.com/repos/{source}"))?;
-        let branch = repo
-            .get("default_branch")
-            .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| {
-                format!(
-                    "unexpected GitHub API response for repository {source}: missing default_branch"
-                )
-            })?;
+        let branch = self.default_branch(source)?;
         let tip: serde_json::Value = self.get_json(&format!(
             "https://api.github.com/repos/{source}/commits/{branch}"
         ))?;
@@ -204,9 +195,29 @@ impl HeadResolver for GitHubResolver {
 }
 
 impl GitHubResolver {
-    // GETs `url` and parses the body as JSON, mapping HTTP and transport
-    // failures to readable reasons (see [`http_error_message`]).
-    fn get_json(&self, url: &str) -> Result<serde_json::Value, String> {
+    /// Returns the default branch of `source` (`owner/repo`).
+    ///
+    /// Shared with the discover flow ([`crate::discover`]) so the repo API
+    /// response handling is not duplicated there.
+    pub(crate) fn default_branch(&self, source: &str) -> Result<String, String> {
+        let repo: serde_json::Value =
+            self.get_json(&format!("https://api.github.com/repos/{source}"))?;
+        repo.get("default_branch")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+            .ok_or_else(|| {
+                format!(
+                    "unexpected GitHub API response for repository {source}: missing default_branch"
+                )
+            })
+    }
+
+    /// GETs `url` and returns the body text, mapping HTTP and transport
+    /// failures to readable reasons (see [`http_error_message`]).
+    ///
+    /// Shared with the discover flow ([`crate::discover`]) for the Trees
+    /// API and raw `SKILL.md` fetches, so rate-limit handling stays uniform.
+    pub(crate) fn get_text(&self, url: &str) -> Result<String, String> {
         let response = self.agent.get(url).call().map_err(|error| match error {
             ureq::Error::Status(status, response) => {
                 // `header` borrows the error-owned response; the message
@@ -220,10 +231,14 @@ impl GitHubResolver {
         response
             .into_string()
             .map_err(|error| format!("request to {url} failed: {error}"))
-            .and_then(|body| {
-                serde_json::from_str(&body)
-                    .map_err(|error| format!("unexpected GitHub API response for {url}: {error}"))
-            })
+    }
+
+    // GETs `url` and parses the body as JSON via [`get_text`][Self::get_text].
+    fn get_json(&self, url: &str) -> Result<serde_json::Value, String> {
+        self.get_text(url).and_then(|body| {
+            serde_json::from_str(&body)
+                .map_err(|error| format!("unexpected GitHub API response for {url}: {error}"))
+        })
     }
 }
 

@@ -12,9 +12,136 @@ use std::time::Instant;
 use eframe::egui;
 
 use crate::apply;
+use crate::discover::{self, GithubRepo, SearchClient, SearchHit};
+use crate::install::{self, InstallOutcome};
 use crate::lockfile;
 use crate::skills::{self, InstalledSkill, SkillRoot};
-use crate::updates::{self, UpdateStatus};
+use crate::updates::{self, HeadResolver, UpdateStatus};
+
+/// Which top-level view the central panel shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum View {
+    /// The installed-skills list with its detail pane.
+    #[default]
+    Installed,
+    /// The skills.sh search-and-install flow.
+    Discover,
+}
+
+/// Search state of the Discover view; results live in `discover_results`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+enum DiscoverSearch {
+    /// Nothing searched yet (or the last search landed).
+    #[default]
+    Idle,
+    /// A search worker is running.
+    Searching,
+    /// The last search failed; carries the reason.
+    Failed(String),
+}
+
+/// A resolved skill ready to preview and install.
+#[derive(Debug, Clone)]
+struct DiscoverPreview {
+    /// The search hit this preview was resolved from.
+    hit: SearchHit,
+    /// Frontmatter description, or `"…"` when unparseable.
+    description: String,
+    /// Raw `SKILL.md` head, truncated to ~2 KB.
+    head: String,
+    /// Skill folder inside the repo (`…/`, or empty for a repo-root skill).
+    dir_prefix: String,
+    /// Branch the tree and preview were fetched from.
+    branch: String,
+    /// Head commit the install would pin.
+    head_commit: String,
+}
+
+/// Preview state of the selected Discover hit.
+#[derive(Debug, Clone, Default)]
+enum DiscoverPreviewState {
+    /// Nothing selected yet.
+    #[default]
+    None,
+    /// A resolve worker is running.
+    Loading,
+    /// Resolved and previewed.
+    Ready(DiscoverPreview),
+    /// Several same-depth folders matched: the user picks one.
+    Ambiguous {
+        /// The search hit the candidates were resolved from.
+        hit: SearchHit,
+        /// Branch the tree was fetched from.
+        branch: String,
+        /// Head commit the install would pin.
+        head_commit: String,
+        /// Tied dir prefixes for the user to choose from.
+        candidates: Vec<String>,
+    },
+    /// The resolve or preview fetch failed; carries the reason.
+    Failed(String),
+}
+
+/// Pending install confirmation modal.
+#[derive(Debug, Clone)]
+struct InstallConfirm {
+    /// The search hit being installed.
+    hit: SearchHit,
+    /// Skill folder inside the repo (`…/`, or empty for a repo-root skill).
+    dir_prefix: String,
+    /// Head commit the install pins.
+    head_commit: String,
+    /// Destination folder (`~/.agents/skills/<name>`).
+    dest: PathBuf,
+}
+
+/// Install worker outcome per search-hit id.
+#[derive(Debug, Clone, Default)]
+enum InstallState {
+    /// No install ran for this hit yet.
+    #[default]
+    None,
+    /// An install worker is running.
+    Installing,
+    /// Files installed and the lock entry added; carries the folder.
+    Done(String),
+    /// Files installed but the lock write failed; the folder stays put.
+    DoneWithoutLock {
+        /// Skill folder now in place.
+        folder: PathBuf,
+        /// Why the lock entry is missing.
+        reason: String,
+    },
+    /// The install failed; carries the reason.
+    Failed(String),
+}
+
+/// Messages from Discover worker threads; polled every frame.
+enum DiscoverMsg {
+    /// A search finished.
+    Searched(Result<Vec<SearchHit>, String>),
+    /// A resolve (or candidate preview) finished for one hit id.
+    Previewed(String, Result<PreviewOutcome, String>),
+    /// An install finished for one hit id.
+    Installed(String, Result<InstallOutcome, String>),
+}
+
+/// Outcome of the select worker: ready to preview, or choices to offer.
+enum PreviewOutcome {
+    /// Resolved to one folder with its preview fetched.
+    Ready(DiscoverPreview),
+    /// Several same-depth folders matched; the user picks one.
+    Ambiguous {
+        /// The search hit the candidates were resolved from.
+        hit: SearchHit,
+        /// Branch the tree was fetched from.
+        branch: String,
+        /// Head commit the install would pin.
+        head_commit: String,
+        /// Tied dir prefixes for the user to choose from.
+        candidates: Vec<String>,
+    },
+}
 
 /// Derives Deserialize/Serialize so we can persist app state on shutdown.
 #[derive(serde::Deserialize, serde::Serialize)]
@@ -59,6 +186,36 @@ pub struct SkillManagerApp {
     /// Shared sender cloned by each per-skill worker thread.
     #[serde(skip)]
     update_tx: Option<mpsc::Sender<(PathBuf, UpdateStatus)>>,
+    /// Which top-level view the central panel shows; never persisted.
+    #[serde(skip)]
+    view: View,
+    /// Text entered in the Discover search box; never persisted.
+    #[serde(skip)]
+    discover_query: String,
+    /// Last search results; never persisted.
+    #[serde(skip)]
+    discover_results: Vec<SearchHit>,
+    /// Search worker state; never persisted.
+    #[serde(skip)]
+    discover_search: DiscoverSearch,
+    /// Id of the selected search hit, if any; never persisted.
+    #[serde(skip)]
+    discover_selected: Option<String>,
+    /// Preview state of the selected hit; never persisted.
+    #[serde(skip)]
+    discover_preview: DiscoverPreviewState,
+    /// Pending install confirmation modal, if any; never persisted.
+    #[serde(skip)]
+    install_confirm: Option<InstallConfirm>,
+    /// Install outcome per search-hit id; never persisted.
+    #[serde(skip)]
+    install_states: HashMap<String, InstallState>,
+    /// Receives Discover worker results; polled every frame.
+    #[serde(skip)]
+    discover_rx: Option<mpsc::Receiver<DiscoverMsg>>,
+    /// Shared sender cloned by each Discover worker thread.
+    #[serde(skip)]
+    discover_tx: Option<mpsc::Sender<DiscoverMsg>>,
 }
 
 impl Default for SkillManagerApp {
@@ -75,6 +232,16 @@ impl Default for SkillManagerApp {
             confirm_update: None,
             update_rx: None,
             update_tx: None,
+            view: View::default(),
+            discover_query: String::new(),
+            discover_results: Vec::new(),
+            discover_search: DiscoverSearch::default(),
+            discover_selected: None,
+            discover_preview: DiscoverPreviewState::default(),
+            install_confirm: None,
+            install_states: HashMap::new(),
+            discover_rx: None,
+            discover_tx: None,
         };
         // A synchronous scan stays simple and fast enough for ~50 skills.
         app.rescan();
@@ -229,6 +396,249 @@ impl SkillManagerApp {
         });
     }
 
+    /// Whether a skill name is already installed in any scanned root.
+    ///
+    /// Used for the `[installed]` marker in the Discover results list.
+    fn is_installed(&self, name: &str) -> bool {
+        self.roots
+            .iter()
+            .flat_map(|root| &root.skills)
+            .any(|skill| skill.name == name)
+    }
+
+    /// Starts a skills.sh search on a worker thread.
+    ///
+    /// Runs `SearchClient::search` off the UI thread, then asks egui for a
+    /// repaint when the results arrive over the Discover channel. Does
+    /// nothing while a search is already running or the query is empty.
+    fn start_search(&mut self, ctx: &egui::Context) {
+        if matches!(self.discover_search, DiscoverSearch::Searching) {
+            return;
+        }
+        let query = self.discover_query.trim().to_owned();
+        if query.is_empty() {
+            return;
+        }
+        if self.discover_tx.is_none() {
+            let (tx, rx) = mpsc::channel();
+            self.discover_tx = Some(tx);
+            self.discover_rx = Some(rx);
+        }
+        let Some(tx) = self.discover_tx.clone() else {
+            // Unreachable after the creation above.
+            return;
+        };
+        self.discover_search = DiscoverSearch::Searching;
+        self.discover_results.clear();
+        self.discover_selected = None;
+        self.discover_preview = DiscoverPreviewState::None;
+        self.install_confirm = None;
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let result = SearchClient::new().search(&query);
+            let _ = tx.send(DiscoverMsg::Searched(result));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Starts resolving one search hit on a worker thread.
+    ///
+    /// Runs default-branch → tree → resolve → preview off the UI thread so
+    /// the interface never blocks on network I/O. Does nothing while a
+    /// resolve is already running.
+    fn start_preview(&mut self, hit: &SearchHit, ctx: &egui::Context) {
+        if matches!(self.discover_preview, DiscoverPreviewState::Loading) {
+            return;
+        }
+        if self.discover_tx.is_none() {
+            let (tx, rx) = mpsc::channel();
+            self.discover_tx = Some(tx);
+            self.discover_rx = Some(rx);
+        }
+        let Some(tx) = self.discover_tx.clone() else {
+            // Unreachable after the creation above.
+            return;
+        };
+        self.discover_selected = Some(hit.id.clone());
+        self.discover_preview = DiscoverPreviewState::Loading;
+        self.install_confirm = None;
+        let hit = hit.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let outcome = resolve_preview(&hit);
+            let _ = tx.send(DiscoverMsg::Previewed(hit.id.clone(), outcome));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Starts fetching the preview for one user-chosen folder candidate.
+    ///
+    /// Same worker pattern as [`start_preview`][Self::start_preview]; the
+    /// branch and head commit are already known, only the raw `SKILL.md`
+    /// fetch runs here.
+    fn start_candidate_preview(
+        &mut self,
+        hit: &SearchHit,
+        branch: &str,
+        head_commit: &str,
+        dir_prefix: &str,
+        ctx: &egui::Context,
+    ) {
+        if self.discover_tx.is_none() {
+            let (tx, rx) = mpsc::channel();
+            self.discover_tx = Some(tx);
+            self.discover_rx = Some(rx);
+        }
+        let Some(tx) = self.discover_tx.clone() else {
+            // Unreachable after the creation above.
+            return;
+        };
+        self.discover_preview = DiscoverPreviewState::Loading;
+        self.install_confirm = None;
+        let hit = hit.clone();
+        let branch = branch.to_owned();
+        let head_commit = head_commit.to_owned();
+        let dir_prefix = dir_prefix.to_owned();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let outcome = preview_candidate(&hit, &branch, &head_commit, &dir_prefix)
+                .map(PreviewOutcome::Ready);
+            let _ = tx.send(DiscoverMsg::Previewed(hit.id.clone(), outcome));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Starts installing the confirmed skill on a worker thread.
+    ///
+    /// Runs `install_skill` off the UI thread, then asks egui for a repaint
+    /// when the outcome arrives. The confirmation modal (repo, skill path,
+    /// commit, destination) is the explicit user consent for this
+    /// disk-and-lock write. Does nothing while this hit is installing.
+    fn start_install(&mut self, confirm: &InstallConfirm, ctx: &egui::Context) {
+        let id = confirm.hit.id.clone();
+        if matches!(self.install_states.get(&id), Some(InstallState::Installing)) {
+            return;
+        }
+        if self.discover_tx.is_none() {
+            let (tx, rx) = mpsc::channel();
+            self.discover_tx = Some(tx);
+            self.discover_rx = Some(rx);
+        }
+        let Some(tx) = self.discover_tx.clone() else {
+            // Unreachable after the creation above.
+            return;
+        };
+        let Some(dest_root) =
+            crate::skills::home_dir().map(|home| home.join(".agents").join("skills"))
+        else {
+            self.install_states.insert(
+                id,
+                InstallState::Failed("cannot locate the home directory".to_owned()),
+            );
+            return;
+        };
+        let Some(lock_path) = crate::lockfile::lock_path() else {
+            self.install_states.insert(
+                id,
+                InstallState::Failed("cannot locate the skill lock file".to_owned()),
+            );
+            return;
+        };
+        self.install_states
+            .insert(id.clone(), InstallState::Installing);
+        self.install_confirm = None;
+        let confirm = confirm.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let outcome = install::install_skill(
+                &confirm.hit,
+                &confirm.dir_prefix,
+                &confirm.head_commit,
+                &dest_root,
+                &lock_path,
+            );
+            let _ = tx.send(DiscoverMsg::Installed(id, outcome));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Moves finished Discover results into state (polled each frame).
+    ///
+    /// Stale preview results (for a hit that is no longer selected) are
+    /// ignored. A finished install rescans, so the new skill appears in the
+    /// Installed view with its lock entry joined.
+    fn poll_discover(&mut self) {
+        let ready: Vec<DiscoverMsg> = {
+            let Some(rx) = self.discover_rx.as_ref() else {
+                return;
+            };
+            let mut ready = Vec::new();
+            while let Ok(message) = rx.try_recv() {
+                ready.push(message);
+            }
+            ready
+        };
+        let mut installed = false;
+        for message in ready {
+            match message {
+                DiscoverMsg::Searched(result) => match result {
+                    Ok(hits) => {
+                        self.discover_results = hits;
+                        self.discover_search = DiscoverSearch::Idle;
+                    }
+                    Err(reason) => {
+                        self.discover_search = DiscoverSearch::Failed(reason);
+                    }
+                },
+                DiscoverMsg::Previewed(id, result) => {
+                    // The user may have selected another hit meanwhile.
+                    if self.discover_selected.as_deref() != Some(id.as_str()) {
+                        continue;
+                    }
+                    match result {
+                        Ok(PreviewOutcome::Ready(preview)) => {
+                            self.discover_preview = DiscoverPreviewState::Ready(preview);
+                        }
+                        Ok(PreviewOutcome::Ambiguous {
+                            hit,
+                            branch,
+                            head_commit,
+                            candidates,
+                        }) => {
+                            self.discover_preview = DiscoverPreviewState::Ambiguous {
+                                hit,
+                                branch,
+                                head_commit,
+                                candidates,
+                            };
+                        }
+                        Err(reason) => {
+                            self.discover_preview = DiscoverPreviewState::Failed(reason);
+                        }
+                    }
+                }
+                DiscoverMsg::Installed(id, result) => match result {
+                    Ok(InstallOutcome::Installed { folder }) => {
+                        self.install_states
+                            .insert(id, InstallState::Done(folder.display().to_string()));
+                        installed = true;
+                    }
+                    Ok(InstallOutcome::InstalledWithoutLock { folder, reason }) => {
+                        self.install_states
+                            .insert(id, InstallState::DoneWithoutLock { folder, reason });
+                        installed = true;
+                    }
+                    Err(reason) => {
+                        self.install_states.insert(id, InstallState::Failed(reason));
+                    }
+                },
+            }
+        }
+        if installed {
+            self.rescan();
+        }
+    }
+
     /// Moves finished single-skill results into `statuses` (polled each frame).
     ///
     /// Results for paths no longer in the scan are ignored, so a late
@@ -371,6 +781,10 @@ impl SkillManagerApp {
             if ui.button("Rescan").clicked() {
                 self.rescan();
             }
+
+            ui.separator();
+            ui.selectable_value(&mut self.view, View::Installed, "Installed");
+            ui.selectable_value(&mut self.view, View::Discover, "Discover");
 
             egui::widgets::global_theme_preference_buttons(ui);
         });
@@ -666,6 +1080,256 @@ impl SkillManagerApp {
             }
         }
     }
+
+    /// Discover view: search box, results, preview and install confirmation.
+    ///
+    /// Replaces the detail pane while the sidebar stays for Installed; every
+    /// network step runs on worker threads with progress states, so the UI
+    /// never blocks.
+    fn discover_pane(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Discover skills");
+        ui.add_space(4.0);
+        ui.label("Search skills.sh, preview the SKILL.md, then install into ~/.agents/skills.");
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            let searching = matches!(self.discover_search, DiscoverSearch::Searching);
+            let response = ui.add_enabled(
+                !searching,
+                egui::TextEdit::singleline(&mut self.discover_query)
+                    .desired_width(f32::INFINITY)
+                    .hint_text("Search skills…"),
+            );
+            // Enter in the search box counts as clicking Search.
+            let go = ui
+                .add_enabled(
+                    !searching,
+                    egui::Button::new(if searching { "Searching…" } else { "Search" }),
+                )
+                .clicked()
+                || (response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)));
+            if go {
+                let ctx = ui.ctx().clone();
+                self.start_search(&ctx);
+            }
+        });
+        if let DiscoverSearch::Failed(reason) = &self.discover_search {
+            ui.add_space(4.0);
+            ui.label(egui::RichText::new(reason).color(egui::Color32::RED));
+        }
+        ui.add_space(4.0);
+
+        // Collect-then-act: the columns borrow `self` immutably while
+        // rendering, and the worker starts need `&mut self` afterwards.
+        let mut pick: Option<SearchHit> = None;
+        let mut candidate_pick: Option<(SearchHit, String, String, String)> = None;
+        let mut install_click: Option<DiscoverPreview> = None;
+        ui.columns(2, |cols| {
+            cols[0].vertical(|ui| {
+                ui.strong(format!("Results ({})", self.discover_results.len()));
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    if self.discover_results.is_empty()
+                        && matches!(self.discover_search, DiscoverSearch::Idle)
+                    {
+                        ui.label(egui::RichText::new("No results yet — run a search.").weak());
+                    }
+                    for hit in &self.discover_results {
+                        let mut label = format!("{} — {}", hit.name, hit.source);
+                        if self.is_installed(&hit.name) {
+                            label.push_str(" [installed]");
+                        }
+                        label.push_str(&format!(" ({} installs)", hit.installs));
+                        let selected = self.discover_selected.as_deref() == Some(hit.id.as_str());
+                        if ui.selectable_label(selected, label).clicked() {
+                            pick = Some(hit.clone());
+                        }
+                    }
+                });
+            });
+            cols[1].vertical(|ui| {
+                ui.strong("Preview");
+                match &self.discover_preview {
+                    DiscoverPreviewState::None => {
+                        ui.label(egui::RichText::new("Select a result to preview.").weak());
+                    }
+                    DiscoverPreviewState::Loading => {
+                        ui.label("Loading preview…");
+                    }
+                    DiscoverPreviewState::Failed(reason) => {
+                        ui.label(egui::RichText::new(reason).color(egui::Color32::RED));
+                    }
+                    DiscoverPreviewState::Ready(preview) => {
+                        Self::render_preview(ui, preview);
+                        let installing = matches!(
+                            self.install_states.get(&preview.hit.id),
+                            Some(InstallState::Installing)
+                        );
+                        if ui
+                            .add_enabled(!installing, egui::Button::new("Install…"))
+                            .clicked()
+                        {
+                            install_click = Some(preview.clone());
+                        }
+                        Self::render_install_state(ui, self.install_states.get(&preview.hit.id));
+                    }
+                    DiscoverPreviewState::Ambiguous {
+                        hit,
+                        branch,
+                        head_commit,
+                        candidates,
+                    } => {
+                        ui.label("Several folders match this skill — pick one:");
+                        for candidate in candidates {
+                            if ui.button(format!("{candidate}SKILL.md")).clicked() {
+                                candidate_pick = Some((
+                                    hit.clone(),
+                                    branch.clone(),
+                                    head_commit.clone(),
+                                    candidate.clone(),
+                                ));
+                            }
+                        }
+                    }
+                }
+            });
+        });
+
+        if let Some(hit) = pick {
+            let ctx = ui.ctx().clone();
+            self.start_preview(&hit, &ctx);
+        }
+        if let Some((hit, branch, head_commit, dir_prefix)) = candidate_pick {
+            let ctx = ui.ctx().clone();
+            self.start_candidate_preview(&hit, &branch, &head_commit, &dir_prefix, &ctx);
+        }
+        if let Some(preview) = install_click {
+            let dest = crate::skills::home_dir().map(|home| {
+                home.join(".agents")
+                    .join("skills")
+                    .join(install::install_dir_name(
+                        &preview.dir_prefix,
+                        &preview.hit.skill_id,
+                    ))
+            });
+            match dest {
+                Some(dest) => {
+                    self.install_confirm = Some(InstallConfirm {
+                        hit: preview.hit.clone(),
+                        dir_prefix: preview.dir_prefix.clone(),
+                        head_commit: preview.head_commit.clone(),
+                        dest,
+                    });
+                }
+                None => {
+                    self.install_states.insert(
+                        preview.hit.id.clone(),
+                        InstallState::Failed("cannot locate the home directory".to_owned()),
+                    );
+                }
+            }
+        }
+        self.install_modal(ui);
+    }
+
+    /// Renders one resolved preview: description, folder path and head.
+    fn render_preview(ui: &mut egui::Ui, preview: &DiscoverPreview) {
+        ui.label(egui::RichText::new(&preview.hit.name).strong());
+        ui.label(format!(
+            "{} — {} installs",
+            preview.hit.source, preview.hit.installs
+        ));
+        ui.add_space(4.0);
+        ui.label(&preview.description);
+        ui.add_space(4.0);
+        if preview.dir_prefix.is_empty() {
+            ui.label("Folder: SKILL.md at the repo root");
+        } else {
+            ui.label(format!("Folder: {}SKILL.md", preview.dir_prefix));
+        }
+        ui.label(format!("Branch: {}", preview.branch));
+        ui.label(format!("Commit: {}", short_sha(&preview.head_commit)));
+        ui.add_space(4.0);
+        egui::ScrollArea::vertical()
+            .max_height(300.0)
+            .show(ui, |ui| {
+                ui.monospace(&preview.head);
+            });
+        ui.add_space(4.0);
+    }
+
+    /// Renders the install outcome for one hit, if any.
+    fn render_install_state(ui: &mut egui::Ui, state: Option<&InstallState>) {
+        match state {
+            None | Some(InstallState::None) => {}
+            Some(InstallState::Installing) => {
+                ui.label("Installing…");
+            }
+            Some(InstallState::Done(folder)) => {
+                ui.label(
+                    egui::RichText::new(format!("Installed to {folder}"))
+                        .color(egui::Color32::GREEN),
+                );
+            }
+            Some(InstallState::DoneWithoutLock { folder, reason }) => {
+                ui.label(
+                    egui::RichText::new(format!("Installed to {} but: {reason}", folder.display()))
+                        .color(egui::Color32::YELLOW),
+                );
+            }
+            Some(InstallState::Failed(reason)) => {
+                ui.label(egui::RichText::new(reason).color(egui::Color32::RED));
+            }
+        }
+    }
+
+    /// Install confirmation modal: repo, skill path, commit, destination.
+    ///
+    /// Opening this modal and clicking Install is the explicit user consent
+    /// for the disk-and-lock write.
+    fn install_modal(&mut self, ui: &mut egui::Ui) {
+        let Some(confirm) = self.install_confirm.clone() else {
+            return;
+        };
+        let mut close = false;
+        let mut apply = false;
+        egui::Window::new(format!("Install {}", confirm.hit.name))
+            .collapsible(false)
+            .resizable(false)
+            .show(ui.ctx(), |ui| {
+                ui.label(format!("Repo: {}", confirm.hit.source));
+                ui.label(format!("Skill path: {}SKILL.md", confirm.dir_prefix));
+                ui.label(format!("Commit: {}", short_sha(&confirm.head_commit)));
+                ui.label(format!("Destination: {}", confirm.dest.display()));
+                ui.add_space(4.0);
+                ui.label(
+                    "The skill folder is downloaded at this commit and moved into ~/.agents/skills, \nthen the lock entry is added. The install refuses when the destination folder \nalready exists.",
+                );
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new("Install").color(egui::Color32::WHITE),
+                            )
+                            .fill(egui::Color32::DARK_RED),
+                        )
+                        .clicked()
+                    {
+                        apply = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        close = true;
+                    }
+                });
+            });
+        if apply {
+            close = true;
+            let ctx = ui.ctx().clone();
+            self.start_install(&confirm, &ctx);
+        }
+        if close {
+            self.install_confirm = None;
+        }
+    }
 }
 
 /// Runs the full T3b apply pipeline for one skill on a worker thread.
@@ -711,6 +1375,48 @@ fn apply_one(skill: &InstalledSkill, latest: &str) -> UpdateStatus {
     }
 }
 
+/// Resolves one search hit to a preview on a worker thread.
+///
+/// Default branch → skill tree → [`discover::resolve_skill_path`] → raw
+/// `SKILL.md` preview; a same-depth tie returns the candidates for the
+/// user to choose from instead of an error.
+fn resolve_preview(hit: &SearchHit) -> Result<PreviewOutcome, String> {
+    let repo = GithubRepo::new();
+    let branch = repo.default_branch(&hit.source)?;
+    let tree = repo.skill_tree(&hit.source, &branch)?;
+    let head_commit = crate::updates::GitHubResolver::new().head_commit(&hit.source)?;
+    match discover::resolve_candidates(&tree, &hit.skill_id)? {
+        discover::ResolveOutcome::Single(dir_prefix) => {
+            preview_candidate(hit, &branch, &head_commit, &dir_prefix).map(PreviewOutcome::Ready)
+        }
+        discover::ResolveOutcome::Ambiguous(candidates) => Ok(PreviewOutcome::Ambiguous {
+            hit: hit.clone(),
+            branch,
+            head_commit,
+            candidates,
+        }),
+    }
+}
+
+/// Fetches the `SKILL.md` preview for one already-resolved folder.
+fn preview_candidate(
+    hit: &SearchHit,
+    branch: &str,
+    head_commit: &str,
+    dir_prefix: &str,
+) -> Result<DiscoverPreview, String> {
+    let repo = GithubRepo::new();
+    let (description, head) = repo.fetch_skill_preview(&hit.source, branch, dir_prefix)?;
+    Ok(DiscoverPreview {
+        hit: hit.clone(),
+        description,
+        head,
+        dir_prefix: dir_prefix.to_owned(),
+        branch: branch.to_owned(),
+        head_commit: head_commit.to_owned(),
+    })
+}
+
 /// First 7 characters of a commit SHA for compact display.
 fn short_sha(sha: &str) -> String {
     sha.chars().take(7).collect()
@@ -725,6 +1431,7 @@ impl eframe::App for SkillManagerApp {
     /// Called each time the UI needs repainting, which may be many times per second.
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll_update_results();
+        self.poll_discover();
         egui::Panel::top("top_panel").show(ui, |ui| self.top_bar(ui));
 
         egui::Panel::left("sidebar")
@@ -733,6 +1440,9 @@ impl eframe::App for SkillManagerApp {
             .show(ui, |ui| self.sidebar(ui));
 
         // The central panel is the region left after adding top/bottom and side panels.
-        egui::CentralPanel::default().show(ui, |ui| self.detail_pane(ui));
+        egui::CentralPanel::default().show(ui, |ui| match self.view {
+            View::Installed => self.detail_pane(ui),
+            View::Discover => self.discover_pane(ui),
+        });
     }
 }

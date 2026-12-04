@@ -3,6 +3,8 @@
 
 mod app;
 mod apply;
+mod discover;
+mod install;
 mod lockfile;
 mod skillhash;
 mod skills;
