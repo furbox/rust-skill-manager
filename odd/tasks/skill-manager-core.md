@@ -1,6 +1,6 @@
 # skill-manager-core — Rust Skill Manager: installed skills, updates, discovery
 Objective: cross-platform egui desktop app that shows the skills installed on this PC, tells when an update is available and applies it, and searches/installs skills from skills.sh and other sources, advancing in small verified steps.
-Branch: `feature/skill-manager-core` (from `master`) · Delivery strategy: `ask-on-risk` · Test runner: `cargo test --profile dev-lowmem -j 1` inside the harness (3 GB job-object cap), `cargo test` elsewhere · Engram mirror: unavailable in this session (no memory tools); this file is canonical.
+Branch: `main` (the `feature/skill-manager-core` name used during development was superseded; all work units landed on `main`) · Delivery strategy: `ask-on-risk` · Test runner: `cargo test --profile dev-lowmem -j 1` inside the harness (3 GB job-object cap), `cargo test` elsewhere · Engram mirror: unavailable in this session (no memory tools); this file is canonical.
 
 ## Specs
 
